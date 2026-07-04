@@ -17,6 +17,7 @@ sys.path.append(parent_directory)
 
 from siyi_sdk.siyi_sdk import SIYISDK
 
+
 def test():
     cam = SIYISDK(server_ip="192.168.144.25", port=37260)
 

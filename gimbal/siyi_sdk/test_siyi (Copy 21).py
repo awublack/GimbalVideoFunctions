@@ -1,0 +1,939 @@
+import sys
+import os
+import cv2
+import numpy as np
+import time
+import threading
+from datetime import datetime
+
+# 【环境净化】
+os.environ["OPENCV_FFMPEG_DEBUG"] = "0"
+os.environ["QT_LOGGING_RULES"] = "*.debug=false;qt.qpa.*=false"
+os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
+
+# 兼容 PyInstaller 打包后的路径
+def get_app_dir():
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    else:
+        return os.path.dirname(os.path.abspath(__file__))
+
+APP_DIR = get_app_dir()
+
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
+                             QHBoxLayout, QLabel, QPushButton, QTextEdit, QGroupBox, QGridLayout,
+                             QDoubleSpinBox, QComboBox, QLineEdit, QSpinBox, QAction, QMessageBox)
+from PyQt5.QtCore import QObject, pyqtSignal, Qt, QTimer, QRect
+from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen
+
+from siyi_sdk import SIYISDK
+from stream import SIYIRTSP
+
+# ==========================================
+# 0. 核心：目标指纹验证器 (分级搜索策略)
+# ==========================================
+class TargetVerifier:
+    def __init__(self):
+        self.hist = None
+        self.bins = 30
+        self.range = [0, 180]
+        
+    def extract_signature(self, frame, bbox):
+        x, y, w, h = [int(v) for v in bbox]
+        x, y = max(0, x), max(0, y)
+        w = min(w, frame.shape[1] - x)
+        h = min(h, frame.shape[0] - y)
+        if w <= 0 or h <= 0: return
+        roi = frame[y:y+h, x:x+w]
+        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist([hsv_roi], [0], None, [self.bins], self.range)
+        cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+        self.hist = hist
+
+    def verify(self, frame, bbox):
+        if self.hist is None: return 1.0
+        x, y, w, h = [int(v) for v in bbox]
+        x, y = max(0, x), max(0, y)
+        w = min(w, frame.shape[1] - x)
+        h = min(h, frame.shape[0] - y)
+        if w <= 0 or h <= 0: return 0.0
+        roi = frame[y:y+h, x:x+w]
+        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist([hsv_roi], [0], None, [self.bins], self.range)
+        cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+        distance = cv2.compareHist(self.hist, hist, cv2.HISTCMP_BHATTACHARYYA)
+        return 1.0 - distance
+
+    def search_target_local(self, frame, prev_bbox, scale_factor=3.0):
+        if self.hist is None: return None, 0.0
+        x, y, w, h = [int(v) for v in prev_bbox]
+        search_w = int(w * scale_factor)
+        search_h = int(h * scale_factor)
+        search_x = max(0, x - (search_w - w) // 2)
+        search_y = max(0, y - (search_h - h) // 2)
+        search_x = min(search_x, frame.shape[1] - search_w)
+        search_y = min(search_y, frame.shape[0] - search_h)
+        if search_w <= 0 or search_h <= 0: return None, 0.0
+        roi = frame[search_y:search_y+search_h, search_x:search_x+search_w]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        backproj = cv2.calcBackProject([hsv], [0], self.hist, self.range, 1)
+        local_x = x - search_x
+        local_y = y - search_y
+        track_window = (local_x, local_y, w, h)
+        ret, track_window = cv2.CamShift(backproj, track_window, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 1))
+        new_x, new_y, new_w, new_h = track_window
+        new_bbox = (new_x + search_x, new_y + search_y, new_w, new_h)
+        sim = self.verify(frame, new_bbox)
+        if sim > 0.55: return new_bbox, sim
+        return None, 0.0
+
+    def search_target_global(self, frame, prev_w, prev_h):
+        if self.hist is None: return None, 0.0, None
+        target_width = 600.0
+        scale = target_width / frame.shape[1]
+        small_frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small_frame, cv2.COLOR_BGR2HSV)
+        backproj = cv2.calcBackProject([hsv], [0], self.hist, self.range, 1)
+        min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(backproj)
+        global_max_loc = (int(max_loc[0] / scale), int(max_loc[1] / scale))
+        if max_val < 20: return None, 0.0, global_max_loc
+        center_x, center_y = max_loc
+        small_w = int(prev_w * scale)
+        small_h = int(prev_h * scale)
+        x1 = max(0, center_x - small_w // 2)
+        y1 = max(0, center_y - small_h // 2)
+        orig_x = int(x1 / scale)
+        orig_y = int(y1 / scale)
+        new_bbox = (orig_x, orig_y, prev_w, prev_h)
+        sim = self.verify(frame, new_bbox)
+        if sim > 0.45: return new_bbox, sim, global_max_loc
+        return None, sim, global_max_loc
+
+# ==========================================
+# 1. 自定义可交互的 QLabel
+# ==========================================
+class TrackingLabel(QLabel):
+    clicked = pyqtSignal(int, int)
+    roi_selected = pyqtSignal(int, int, int, int)
+    drag_started = pyqtSignal()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._start_pos = self._end_pos = None
+        self._is_dragging = False
+        self._drag_threshold = 5
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._start_pos = self._end_pos = event.pos()
+            self._is_dragging = False
+        super().mousePressEvent(event)
+        
+    def mouseMoveEvent(self, event):
+        if self._start_pos and event.buttons() & Qt.LeftButton:
+            self._end_pos = event.pos()
+            dx, dy = self._end_pos.x() - self._start_pos.x(), self._end_pos.y() - self._start_pos.y()
+            if not self._is_dragging and (abs(dx) > self._drag_threshold or abs(dy) > self._drag_threshold):
+                self._is_dragging = True
+                self.drag_started.emit()
+            if self._is_dragging: self.update()
+        super().mouseMoveEvent(event)
+        
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._start_pos:
+            self._end_pos = event.pos()
+            if self._is_dragging:
+                x1, y1 = min(self._start_pos.x(), self._end_pos.x()), min(self._start_pos.y(), self._end_pos.y())
+                x2, y2 = max(self._start_pos.x(), self._end_pos.x()), max(self._start_pos.y(), self._end_pos.y())
+                self.roi_selected.emit(x1, y1, x2 - x1, y2 - y1)
+            else:
+                self.clicked.emit(self._start_pos.x(), self._start_pos.y())
+            self._start_pos = self._end_pos = None
+            self._is_dragging = False
+            self.update()
+        super().mouseReleaseEvent(event)
+        
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._is_dragging and self._start_pos and self._end_pos:
+            painter = QPainter(self)
+            painter.setPen(QPen(Qt.green, 2, Qt.DashLine))
+            painter.drawRect(QRect(self._start_pos, self._end_pos).normalized())
+
+# ==========================================
+# 2. 后端核心逻辑 (彻底修复 Disconnect 卡死与 Segfault)
+# ==========================================
+class CameraWorker(QObject):
+    frame_signal = pyqtSignal(np.ndarray)
+    status_signal = pyqtSignal(dict)
+    log_signal = pyqtSignal(str)
+    tracking_lost_signal = pyqtSignal()
+    connection_success_signal = pyqtSignal()
+    connection_failed_signal = pyqtSignal()
+    connection_disconnected_signal = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.cam = None
+        self.rtsp = None
+        self._tracker = None
+        self._tracking_mode = False
+        self._tracker_bbox = None
+        self._tracker_init_pending = False
+        self._tracker_name = "Unknown"
+        self._tracker_type = "CSRT" 
+        
+        self._verifier = TargetVerifier()
+        self._track_state = 'NORMAL'
+        self._last_good_bbox = None
+        self._lost_frames = 0
+        self._max_lost_frames = 150
+        self._frame_count = 0
+        self._is_first_control_frame = True
+        self._current_search_loc = None
+        self._prev_nx = self._prev_ny = 0.0
+        
+        self._is_recording = False
+        self._video_writer = None
+        self._record_filename = ""
+        
+        self._frame_timer = QTimer()
+        self._frame_timer.timeout.connect(self.process_stream)
+        self._status_timer = QTimer()
+        self._status_timer.timeout.connect(self.update_status)
+
+    def start_timers(self):
+        self._frame_timer.start(30)
+        self._status_timer.start(200)
+
+    def stop_timers(self):
+        # 必须在主线程调用此方法
+        self._frame_timer.stop()
+        self._status_timer.stop()
+
+    def connect_and_start(self, ip, port, rtsp_port):
+        try:
+            self.log_signal.emit("Cleaning up old connections...")
+            if self._is_recording: self.stop_recording()
+            if self._tracking_mode: self.stop_tracking()
+            
+            # 暴力清理旧连接 (防卡死)
+            if self.rtsp:
+                self.rtsp._stopped = True
+                self.rtsp = None
+            if self.cam:
+                self.cam._stop = True
+                try: self.cam._socket.close()
+                except: pass
+                self.cam = None
+            
+            self.log_signal.emit(f"Initializing SIYI SDK ({ip}:{port})...")
+            self.cam = SIYISDK(server_ip=ip, port=port, debug=False)
+            if not self.cam.connect(maxWaitTime=5.0, maxRetries=3):
+                self.log_signal.emit("❌ Failed to connect to camera.")
+                self.connection_failed_signal.emit()
+                return
+            
+            self.log_signal.emit("✅ Connected!")
+            cam_str = self.cam.getCameraTypeString()
+            self.log_signal.emit(f"📷 {cam_str} | FW: {self.cam.getFirmwareVersion()}")
+            
+            paths = [
+                f"rtsp://{ip}:{rtsp_port}/main.264", 
+                f"rtsp://{ip}:{rtsp_port}/live.264",
+                f"rtsp://{ip}:{rtsp_port}/video1", 
+                f"rtsp://{ip}:{rtsp_port}/stream.264"
+            ]
+            self.rtsp = None
+            for url in paths:
+                self.log_signal.emit(f"Probing: {url} ...")
+                cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+                if cap.isOpened():
+                    ret, _ = cap.read()
+                    cap.release()
+                    if ret:
+                        self.log_signal.emit(f"✅ RTSP Found: {url}")
+                        self.rtsp = SIYIRTSP(rtsp_url=url, cam_name=cam_str, debug=False, use_udp=True)
+                        break
+            
+            if not self.rtsp:
+                self.log_signal.emit("❌ No RTSP stream found.")
+                self.connection_failed_signal.emit()
+                return
+            
+            time.sleep(1.0)
+            self.log_signal.emit("✅ Ready. Drag to track.")
+            self.connection_success_signal.emit()
+            
+        except Exception as e:
+            self.log_signal.emit(f"❌ Fatal Error: {e}")
+            self.connection_failed_signal.emit()
+
+    # ================= 核心修复：非阻塞、防 Segfault 的安全断开 =================
+    def disconnect_camera(self):
+        """
+        安全断开连接。
+        绝不调用原生的 close() 和 disconnect() (它们内部有 join() 和 release() 会导致卡死和段错误)。
+        直接设置停止标志，关闭 Socket，然后丢弃对象引用。
+        """
+        try:
+            self.log_signal.emit("Disconnecting...")
+            
+            # 1. 暴力停止 RTSP 流 (绝不 release，绝不 join)
+            if self.rtsp:
+                self.rtsp._stopped = True  # 让底层循环自行退出
+                self.rtsp = None           # 直接丢弃引用，让 Python GC 处理
+                
+            # 2. 暴力停止 SDK (绝不 join)
+            if self.cam:
+                self.cam._stop = True      # 让所有内部线程退出
+                try:
+                    self.cam._socket.close()  # 强制解除 recvfrom 阻塞
+                except:
+                    pass
+                self.cam = None             # 直接丢弃引用
+                
+            self.log_signal.emit("✅ Disconnected.")
+        except Exception as e:
+            self.log_signal.emit(f"❌ Disconnect error: {e}")
+        finally:
+            # 无论如何都发射信号，确保 UI 状态绝对能恢复
+            self.connection_disconnected_signal.emit()
+
+    def cleanup(self):
+        # 程序退出时的清理，同样使用暴力方式防止卡死
+        if self._is_recording: self.stop_recording()
+        if self._tracking_mode: self.stop_tracking()
+        if self.rtsp:
+            self.rtsp._stopped = True
+            self.rtsp = None
+        if self.cam:
+            self.cam._stop = True
+            try: self.cam._socket.close()
+            except: pass
+            self.cam = None
+
+    # ================= 跟踪与媒体逻辑 (保持不变) =================
+    def set_tracker_type(self, tracker_type: str):
+        clean_type = tracker_type.split(" ")[0].upper()
+        if clean_type in ["CSRT", "KCF", "MOSSE"]:
+            self._tracker_type = clean_type
+            self.log_signal.emit(f"🔄 Tracker: {clean_type}")
+            if self._tracking_mode and self._tracker_bbox:
+                self._tracker_init_pending = True
+                self._tracker = None
+
+    def _create_tracker(self):
+        t_type = self._tracker_type
+        tracker, name = None, "Unknown"
+        if t_type == "CSRT":
+            if hasattr(cv2, 'legacy') and hasattr(cv2.legacy, 'TrackerCSRT_create'): tracker, name = cv2.legacy.TrackerCSRT_create(), "CSRT"
+            elif hasattr(cv2, 'TrackerCSRT_create'): tracker, name = cv2.TrackerCSRT_create(), "CSRT"
+        elif t_type == "KCF":
+            if hasattr(cv2, 'legacy') and hasattr(cv2.legacy, 'TrackerKCF_create'): tracker, name = cv2.legacy.TrackerKCF_create(), "KCF"
+            elif hasattr(cv2, 'TrackerKCF_create'): tracker, name = cv2.TrackerKCF_create(), "KCF"
+        elif t_type == "MOSSE":
+            if hasattr(cv2, 'legacy') and hasattr(cv2.legacy, 'TrackerMOSSE_create'): tracker, name = cv2.legacy.TrackerMOSSE_create(), "MOSSE"
+            elif hasattr(cv2, 'TrackerMOSSE_create'): tracker, name = cv2.TrackerMOSSE_create(), "MOSSE"
+        if tracker is None:
+            if hasattr(cv2, 'legacy') and hasattr(cv2.legacy, 'TrackerKCF_create'): tracker, name = cv2.legacy.TrackerKCF_create(), "KCF(FB)"
+            elif hasattr(cv2, 'TrackerKCF_create'): tracker, name = cv2.TrackerKCF_create(), "KCF(FB)"
+        return tracker, name
+
+    def init_tracker(self, x, y, w, h):
+        self.log_signal.emit(f"🎯 Init Tracker: {x},{y},{w},{h}")
+        self._tracker = None  
+        self._tracker_bbox = (x, y, w, h)
+        self._last_good_bbox = self._tracker_bbox
+        self._tracker_init_pending = True
+        self._tracking_mode = True
+        self._track_state = 'NORMAL'
+        self._lost_frames = 0
+        self._frame_count = 0
+        self._is_first_control_frame = True
+        self._current_search_loc = None
+        self.set_gimbal_speed(0, 0)
+
+    def stop_tracking(self):
+        self._tracking_mode = False
+        self._tracker = None
+        self._track_state = 'NORMAL'
+        self._current_search_loc = None
+        self._tracker_bbox = None      
+        self._last_good_bbox = None    
+        self.set_gimbal_speed(0, 0)
+        self.log_signal.emit("⏹️ Tracking Stopped.")
+
+    def take_screenshot(self):
+        if not self.rtsp: return
+        frame = self.rtsp.getFrame()
+        if frame is not None:
+            frame = cv2.flip(frame, 0)
+            screenshot_dir = os.path.join(APP_DIR, "screenshots")
+            os.makedirs(screenshot_dir, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = os.path.join(screenshot_dir, f"screenshot_{timestamp}.jpg")
+            cv2.imwrite(filename, frame)
+            self.log_signal.emit(f"📸 Saved: {filename}")
+
+    def start_recording(self):
+        if not self.rtsp: return
+        frame = self.rtsp.getFrame()
+        if frame is not None:
+            frame = cv2.flip(frame, 0)
+            recording_dir = os.path.join(APP_DIR, "recordings")
+            os.makedirs(recording_dir, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self._record_filename = os.path.join(recording_dir, f"video_{timestamp}.mp4")
+            h, w = frame.shape[:2]
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            self._video_writer = cv2.VideoWriter(self._record_filename, fourcc, 20.0, (w, h))
+            if not self._video_writer.isOpened():
+                self._record_filename = self._record_filename.replace('.mp4', '.avi')
+                fourcc = cv2.VideoWriter_fourcc(*'XVID')
+                self._video_writer = cv2.VideoWriter(self._record_filename, fourcc, 20.0, (w, h))
+            if self._video_writer.isOpened():
+                self._is_recording = True
+                self.log_signal.emit(f"🔴 Recording: {self._record_filename}")
+            else:
+                self.log_signal.emit("❌ Failed to start video writer.")
+                self._video_writer = None
+
+    def stop_recording(self):
+        if self._video_writer:
+            self._video_writer.release()
+            self._video_writer = None
+        self._is_recording = False
+        self.log_signal.emit(f"⏹️ Stopped: {self._record_filename}")
+
+    def process_stream(self):
+        if not self.cam or not self.rtsp: return
+        frame = self.rtsp.getFrame()
+        if frame is not None:
+            frame = cv2.flip(frame, 0)
+            if self._is_recording and self._video_writer:
+                self._video_writer.write(frame)
+                
+            just_initialized = False
+            if self._tracking_mode:
+                self._frame_count += 1
+                if self._tracker_init_pending:
+                    self._tracker, self._tracker_name = self._create_tracker()
+                    if self._tracker:
+                        self._tracker.init(frame, self._tracker_bbox)
+                        self._verifier.extract_signature(frame, self._tracker_bbox)
+                        self._tracker_init_pending = False
+                        just_initialized = True
+                        self.log_signal.emit(f"✅ {self._tracker_name} Init.")
+                    else:
+                        self._tracking_mode = False
+                        self.tracking_lost_signal.emit()
+                
+                if self._tracker and not just_initialized:
+                    success, bbox = self._tracker.update(frame)
+                    if self._frame_count % 3 == 0:
+                        sim = self._verifier.verify(frame, bbox)
+                        is_similar = sim > 0.55
+                    else:
+                        is_similar = (self._track_state == 'NORMAL')
+
+                    if success:
+                        if is_similar:
+                            if self._track_state != 'NORMAL':
+                                self.log_signal.emit("✅ Target Re-acquired!")
+                            self._track_state = 'NORMAL'
+                            self._current_search_loc = None
+                            self._lost_frames = 0
+                            self._last_good_bbox = bbox
+                            self._tracker_bbox = bbox
+                            self._control_gimbal(frame, bbox)
+                        else:
+                            if self._track_state == 'NORMAL':
+                                self.log_signal.emit("⚠️ Occlusion Detected! Holding...")
+                                self._track_state = 'OCCLUDED'
+                                self.set_gimbal_speed(0, 0)
+                            self._lost_frames += 1
+                    else:
+                        if self._track_state != 'SEARCHING':
+                            self.log_signal.emit("❌ Tracking Lost! Global Scanning...")
+                            self._track_state = 'SEARCHING'
+                            self.set_gimbal_speed(0, 0)
+                        self._lost_frames += 1
+
+                    if self._track_state in ['OCCLUDED', 'SEARCHING']:
+                        if self._lost_frames > self._max_lost_frames:
+                            self.log_signal.emit("❌ Target lost permanently.")
+                            self.stop_tracking()
+                            self.tracking_lost_signal.emit()
+                        else:
+                            search_bbox = self._last_good_bbox if self._last_good_bbox else self._tracker_bbox
+                            prev_w, prev_h = search_bbox[2], search_bbox[3]
+                            new_bbox, new_sim, search_loc = None, 0.0, None
+                            if self._track_state == 'OCCLUDED':
+                                new_bbox, new_sim = self._verifier.search_target_local(frame, search_bbox, scale_factor=3.0)
+                            elif self._track_state == 'SEARCHING':
+                                new_bbox, new_sim, search_loc = self._verifier.search_target_global(frame, prev_w, prev_h)
+                            self._current_search_loc = search_loc 
+                            if new_bbox is not None:
+                                if self._track_state != 'NORMAL':
+                                    self.log_signal.emit(f"✅ Recovered! Sim: {new_sim:.2f}")
+                                self._tracker_bbox = new_bbox
+                                self._last_good_bbox = new_bbox
+                                self._tracker.init(frame, self._tracker_bbox)
+                                self._verifier.extract_signature(frame, self._tracker_bbox)
+                                self._track_state = 'NORMAL'
+                                self._lost_frames = 0
+                                self._is_first_control_frame = True
+                                self._current_search_loc = None
+
+            yaw, pitch, roll = self.cam.getAttitude()
+            zoom = self.cam.getCurrentZoomLevel()
+            mode_str = {0: "LOCK", 1: "FOLLOW", 2: "FPV"}.get(self.cam.getMotionMode(), "UNKNOWN")
+            
+            if self._track_state == 'NORMAL': status_text, color = "TRACKING", (0, 255, 0)
+            elif self._track_state == 'OCCLUDED': status_text, color = "OCCLUDED (HOLD)", (0, 255, 255)
+            elif self._track_state == 'SEARCHING': status_text, color = "SEARCHING GLOBAL...", (0, 0, 255)
+            else: status_text, color = "IDLE", (128, 128, 128)
+
+            cv2.putText(frame, f"Yaw: {yaw:6.1f}  Pitch: {pitch:6.1f} | {status_text}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+            cv2.putText(frame, f"Zoom: {zoom:4.1f}x      Mode: {mode_str}", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            
+            if self._tracker_bbox and self._track_state != 'IDLE' and not just_initialized:
+                x, y, w, h = [int(v) for v in self._tracker_bbox]
+                cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+            
+            if self._track_state == 'SEARCHING' and self._current_search_loc:
+                sx, sy = self._current_search_loc
+                cv2.circle(frame, (sx, sy), 20, (0, 0, 255), 2)
+                cv2.line(frame, (sx-30, sy), (sx+30, sy), (0, 0, 255), 2)
+                cv2.line(frame, (sx, sy-30), (sx, sy+30), (0, 0, 255), 2)
+            
+            if self._is_recording:
+                cv2.circle(frame, (frame.shape[1] - 30, 30), 10, (0, 0, 255), -1)
+                cv2.putText(frame, "REC", (frame.shape[1] - 80, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+
+            self.frame_signal.emit(frame)
+
+    def _control_gimbal(self, frame, bbox):
+        frame_h, frame_w = frame.shape[:2]
+        center_x, center_y = frame_w / 2, frame_h / 2
+        x, y, w, h = bbox
+        target_cx, target_cy = x + w / 2, y + h / 2
+        nx = (target_cx - center_x) / center_x
+        ny = (target_cy - center_y) / center_y
+        if self._is_first_control_frame:
+            dnx, dny = 0.0, 0.0
+            self._is_first_control_frame = False
+        else:
+            dnx = nx - self._prev_nx
+            dny = ny - self._prev_ny
+            dny = max(-0.05, min(0.05, dny))
+        self._prev_nx, self._prev_ny = nx, ny
+        KP_YAW, KD_YAW = 1.5, 0.8
+        DEADZONE_YAW, MAX_SPEED_YAW = 0.05, 60
+        KP_PITCH, KD_PITCH = 1.2, 0.1
+        DEADZONE_PITCH, MAX_SPEED_PITCH = 0.10, 40
+        raw_yaw_speed = 0.0 if abs(nx) < DEADZONE_YAW else - (KP_YAW * nx + KD_YAW * dnx)
+        raw_pitch_speed = 0.0 if abs(ny) < DEADZONE_PITCH else - (KP_PITCH * ny + KD_PITCH * dny)
+        yaw_speed = int(max(-100, min(100, raw_yaw_speed * MAX_SPEED_YAW)))
+        pitch_speed = int(max(-100, min(100, raw_pitch_speed * MAX_SPEED_PITCH)))
+        if abs(nx) < 0.02 and abs(dnx) < 0.01: yaw_speed = 0
+        if abs(ny) < 0.03 and abs(dny) < 0.01: pitch_speed = 0
+        self.set_gimbal_speed(yaw_speed, pitch_speed)
+
+    def update_status(self):
+        if not self.cam: return
+        self.cam.requestCurrentZoomLevel()
+        zoom = self.cam.getCurrentZoomLevel()
+        if zoom <= 0: zoom = self.cam.getZoomLevel()
+        self.status_signal.emit({"yaw": self.cam.getAttitude()[0], "pitch": self.cam.getAttitude()[1],
+                                 "zoom": zoom, "mode": self.cam.getMotionMode()})
+
+    def set_gimbal_speed(self, yaw, pitch):
+        if self.cam: self.cam.requestGimbalSpeed(yaw, pitch)
+    def set_zoom(self, d):
+        if self.cam:
+            if d == 1: self.cam.requestZoomIn()
+            elif d == -1: self.cam.requestZoomOut()
+            else: self.cam.requestZoomHold()
+    def set_mode(self, m):
+        if self.cam:
+            if m == 1: self.cam.requestFollowMode()
+            elif m == 2: self.cam.requestLockMode()
+            elif m == 3: self.cam.requestFPVMode()
+    def center_gimbal(self):
+        if self.cam: self.cam.requestCenterGimbal()
+    def set_angles(self, yaw, pitch):
+        if self.cam:
+            self.log_signal.emit(f"🎯 Angles: Yaw:{yaw}, Pitch:{pitch}")
+            self.cam.requestSetAngles(yaw, pitch)
+    def emergency_stop(self):
+        if self.cam:
+            self.cam.requestGimbalSpeed(0, 0)
+            self.cam.requestZoomHold()
+            self.stop_tracking()
+            self.log_signal.emit("⚠️ EMERGENCY STOP")
+
+# ==========================================
+# 3. 前端 UI
+# ==========================================
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("SIYI Gimbal Pro (Stable & Anti-Occlusion)")
+        self.resize(1100, 750)
+        
+        self._app_state = 'IDLE' 
+        self._freeze_video = False  
+        self._was_tracking_before_drag = False 
+        self._pixmap_w = self._pixmap_h = self._frame_w = self._frame_h = 0
+
+        self.worker = CameraWorker()
+        self.worker.frame_signal.connect(self.update_video_frame)
+        self.worker.status_signal.connect(self.update_status_panel)
+        self.worker.log_signal.connect(self.append_log)
+        self.worker.tracking_lost_signal.connect(self.stop_tracking_all)
+        self.worker.connection_success_signal.connect(self.on_connection_success)
+        self.worker.connection_failed_signal.connect(self.on_connection_failed)
+        self.worker.connection_disconnected_signal.connect(self.on_connection_disconnected)
+
+        self.init_ui()
+        self.video_label.setText("Modify IP/Ports and click Connect.")
+
+    def init_ui(self):
+        self.create_menus()
+        
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        main_layout = QHBoxLayout(central_widget)
+
+        self.video_label = TrackingLabel("Initializing...")
+        self.video_label.setAlignment(Qt.AlignCenter)
+        self.video_label.setMinimumSize(640, 480)
+        self.video_label.setStyleSheet("background-color: black; color: white; border: 2px solid #444;")
+        self.video_label.clicked.connect(self.on_label_clicked)
+        self.video_label.roi_selected.connect(self.on_roi_selected)
+        self.video_label.drag_started.connect(self.on_drag_started) 
+        main_layout.addWidget(self.video_label, stretch=3)
+
+        right_panel = QVBoxLayout()
+        
+        conn_group = QGroupBox("Connection Settings")
+        conn_layout = QHBoxLayout()
+        self.ip_input = QLineEdit("192.168.144.25")
+        self.port_input = QSpinBox(); self.port_input.setRange(1, 65535); self.port_input.setValue(37260)
+        self.rtsp_port_input = QSpinBox(); self.rtsp_port_input.setRange(1, 65535); self.rtsp_port_input.setValue(8554)
+        
+        self.btn_connect = QPushButton("Connect")
+        self.btn_connect.setStyleSheet("background-color: #28a745; color: white; font-weight: bold;")
+        
+        conn_layout.addWidget(QLabel("IP:"))
+        conn_layout.addWidget(self.ip_input, stretch=2)
+        conn_layout.addWidget(QLabel("Ctrl:"))
+        conn_layout.addWidget(self.port_input, stretch=1)
+        conn_layout.addWidget(QLabel("RTSP:"))
+        conn_layout.addWidget(self.rtsp_port_input, stretch=1)
+        conn_layout.addWidget(self.btn_connect)
+        conn_group.setLayout(conn_layout); right_panel.addWidget(conn_group)
+
+        media_group = QGroupBox("Media Capture")
+        media_layout = QHBoxLayout()
+        self.btn_screenshot = QPushButton("📷 Screenshot")
+        self.btn_record = QPushButton("🔴 Start Record")
+        self.btn_record.setStyleSheet("background-color: #5bc0de; color: white; font-weight: bold;")
+        media_layout.addWidget(self.btn_screenshot); media_layout.addWidget(self.btn_record)
+        media_group.setLayout(media_layout); right_panel.addWidget(media_group)
+
+        status_group = QGroupBox("Status"); status_layout = QGridLayout()
+        self.lbl_yaw, self.lbl_pitch, self.lbl_zoom, self.lbl_mode = QLabel("0.0"), QLabel("0.0"), QLabel("1.0x"), QLabel("UNK")
+        for i, (k, v) in enumerate([("Yaw:", self.lbl_yaw), ("Pitch:", self.lbl_pitch), ("Zoom:", self.lbl_zoom), ("Mode:", self.lbl_mode)]):
+            status_layout.addWidget(QLabel(k), i, 0); status_layout.addWidget(v, i, 1)
+        status_group.setLayout(status_layout); right_panel.addWidget(status_group)
+
+        angle_group = QGroupBox("Set Angles"); angle_layout = QHBoxLayout()
+        self.spin_yaw = QDoubleSpinBox(); self.spin_yaw.setRange(-270.0, 270.0); self.spin_yaw.setPrefix("Yaw: "); self.spin_yaw.setSuffix("°")
+        self.spin_pitch = QDoubleSpinBox(); self.spin_pitch.setRange(-90.0, 90.0); self.spin_pitch.setPrefix("Pitch: "); self.spin_pitch.setSuffix("°")
+        self.btn_set_angles = QPushButton("Go"); self.btn_set_angles.setStyleSheet("background-color: #5bc0de; color: white; font-weight: bold;")
+        angle_layout.addWidget(self.spin_yaw); angle_layout.addWidget(self.spin_pitch); angle_layout.addWidget(self.btn_set_angles)
+        angle_group.setLayout(angle_layout); right_panel.addWidget(angle_group)
+
+        ctrl_group = QGroupBox("Tracking"); ctrl_layout = QVBoxLayout()
+        top_ctrl = QHBoxLayout()
+        self.combo_tracker = QComboBox(); self.combo_tracker.addItems(["CSRT (Recommended)", "KCF (Balanced)", "MOSSE (Fast)"])
+        self.combo_tracker.currentTextChanged.connect(self.worker.set_tracker_type)
+        self.btn_track = QPushButton("Start Tracking (Drag)"); self.btn_track.setMinimumWidth(220); self.btn_track.setMinimumHeight(40)
+        self.btn_track.setStyleSheet("background-color: #f0ad4e; color: white; font-weight: bold; font-size: 14px;")
+        top_ctrl.addWidget(self.combo_tracker, 1); top_ctrl.addWidget(self.btn_track, 1)
+        ctrl_layout.addLayout(top_ctrl)
+        self.btn_center = QPushButton("Center (C)"); ctrl_layout.addWidget(self.btn_center)
+        ctrl_group.setLayout(ctrl_layout); right_panel.addWidget(ctrl_group)
+
+        zoom_group = QGroupBox("Zoom & Safety"); zoom_layout = QHBoxLayout()
+        self.btn_zoom_in, self.btn_zoom_out = QPushButton("Zoom In (+)"), QPushButton("Zoom Out (-)")
+        self.btn_estop = QPushButton("EMERGENCY STOP (Space)")
+        self.btn_estop.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold; font-size: 14px;")
+        zoom_layout.addWidget(self.btn_zoom_in); zoom_layout.addWidget(self.btn_zoom_out); zoom_layout.addWidget(self.btn_estop)
+        zoom_group.setLayout(zoom_layout); right_panel.addWidget(zoom_group)
+
+        log_group = QGroupBox("Logs"); log_layout = QVBoxLayout()
+        self.txt_log = QTextEdit(); self.txt_log.setReadOnly(True); self.txt_log.setFixedHeight(120)
+        self.txt_log.setStyleSheet("background-color: #2b2b2b; color: #00ff00; font-family: Consolas;")
+        log_layout.addWidget(self.txt_log); log_group.setLayout(log_layout); right_panel.addWidget(log_group)
+
+        main_layout.addLayout(right_panel, stretch=1)
+
+        self.btn_connect.clicked.connect(self.on_connect_btn_clicked)
+        self.btn_screenshot.clicked.connect(self.on_screenshot_clicked)
+        self.btn_record.clicked.connect(self.on_record_clicked)
+        self.btn_track.clicked.connect(self.toggle_tracking_mode)
+        self.btn_center.clicked.connect(self.worker.center_gimbal)
+        self.btn_estop.clicked.connect(self.worker.emergency_stop)
+        self.btn_set_angles.clicked.connect(self.on_set_angles_clicked)
+        self.btn_zoom_in.pressed.connect(lambda: self.worker.set_zoom(1))
+        self.btn_zoom_in.released.connect(lambda: self.worker.set_zoom(0))
+        self.btn_zoom_out.pressed.connect(lambda: self.worker.set_zoom(-1))
+        self.btn_zoom_out.released.connect(lambda: self.worker.set_zoom(0))
+        self._update_ui_for_state()
+
+    def create_menus(self):
+        menubar = self.menuBar()
+        help_menu = menubar.addMenu('Help (帮助)')
+        usage_action = QAction('Usage Guide (使用帮助)', self)
+        usage_action.triggered.connect(self.show_usage_guide)
+        help_menu.addAction(usage_action)
+        protocol_action = QAction('Protocol Specs (协议说明)', self)
+        protocol_action.triggered.connect(self.show_protocol_specs)
+        help_menu.addAction(protocol_action)
+        help_menu.addSeparator()
+        contact_action = QAction('About / Contact (关于/联系)', self)
+        contact_action.triggered.connect(self.show_contact_info)
+        help_menu.addAction(contact_action)
+
+    def show_usage_guide(self):
+        msg = """<b>SIYI Gimbal Pro - 使用帮助</b><br><br>
+        <b>1. 连接管理：</b><br>
+        - 输入 IP、控制端口(默认37260)、RTSP端口(默认8554)后点击 Connect。<br>
+        - 连接成功后按钮变为 Disconnect，此时可点击断开并重新配置 IP。<br><br>
+        <b>2. 云台与变焦控制：</b><br>
+        - <b>W / S</b>：Pitch 轴 上 / 下<br>
+        - <b>A / D</b>：Yaw 轴 左 / 右<br>
+        - <b>+ / -</b>：变焦 放大 / 缩小<br>
+        - <b>Space</b>：急停 (停止所有运动)<br><br>
+        <b>3. 目标跟踪：</b><br>
+        - 在视频画面上<b>按住鼠标左键拖拽</b>框选目标，松开后自动开始跟踪。<br>
+        - 跟踪过程中可再次拖拽框选新目标以无缝切换。<br><br>
+        <b>4. 媒体捕获：</b><br>
+        - <b>Screenshot</b>：保存当前高清画面到 screenshots 文件夹。<br>
+        - <b>Record</b>：开始/停止录制视频到 recordings 文件夹。"""
+        QMessageBox.information(self, "使用帮助 (Usage Guide)", msg)
+
+    def show_protocol_specs(self):
+        msg = """<b>SIYI 云台相机 SDK 协议说明</b><br><br>
+        <b>1. 通信接口：</b><br>
+        - 协议类型：UDP / TCP<br>
+        - 默认 IP 地址：192.168.144.25<br>
+        - 控制端口 (Ctrl Port)：37260<br>
+        - RTSP 视频流端口 (RTSP Port)：8554<br><br>
+        <b>2. 核心指令 (CMD_ID)：</b><br>
+        - <b>0x07</b>：云台速度控制 (Gimbal Rotation)<br>
+        - <b>0x0E</b>：设置云台绝对角度 (Set Gimbal Attitude)<br>
+        - <b>0x05 / 0x0F</b>：手动变焦 / 绝对变焦 (Zoom)<br>
+        - <b>0x0C</b>：拍照 / 录像 / 模式切换 (Photo/Record/Mode)<br>
+        - <b>0x0D</b>：获取云台姿态 (Request Gimbal Attitude)<br><br>
+        <b>3. 数据帧格式：</b><br>
+        - 帧头 (STX): 0x5566<br>
+        - 校验 (CRC16): CRC-16/CCITT"""
+        QMessageBox.information(self, "协议说明 (Protocol Specs)", msg)
+
+    def show_contact_info(self):
+        msg = """<b>SIYI Gimbal Pro Test Suite</b><br>
+        版本：v1.0 (Stable & Anti-Occlusion)<br><br>
+        <b>开发者 / Developer</b><br>
+        - 邮箱 (Email): <a href="mailto:awublack@126.com">awublack@126.com</a><br>
+        - 电话 (Phone): 13504316907<br><br>
+        欢迎联系反馈问题或交流技术！"""
+        QMessageBox.information(self, "关于 / 联系 (About / Contact)", msg)
+
+    def on_connect_btn_clicked(self):
+        if self.btn_connect.text() == "Connect":
+            self.start_connection()
+        else:
+            self.start_disconnect()
+
+    def start_connection(self):
+        ip = self.ip_input.text()
+        port = self.port_input.value()
+        rtsp_port = self.rtsp_port_input.value()
+        self.append_log(f"🔄 Connecting to {ip} (Ctrl:{port}, RTSP:{rtsp_port})...")
+        self.btn_connect.setEnabled(False)
+        self.btn_connect.setText("Connecting...")
+        conn_thread = threading.Thread(target=self.worker.connect_and_start, args=(ip, port, rtsp_port), daemon=True)
+        conn_thread.start()
+
+    def start_disconnect(self):
+        self.append_log("🔄 Disconnecting...")
+        self.btn_connect.setEnabled(False)
+        self.btn_connect.setText("Disconnecting...")
+        disc_thread = threading.Thread(target=self.worker.disconnect_camera, daemon=True)
+        disc_thread.start()
+
+    def on_connection_success(self):
+        self.btn_connect.setEnabled(True)
+        self.btn_connect.setText("Disconnect")
+        self.btn_connect.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold;")
+        self.ip_input.setEnabled(False)
+        self.port_input.setEnabled(False)
+        self.rtsp_port_input.setEnabled(False)
+        self.video_label.setText("")
+        self.worker.start_timers()
+
+    def on_connection_failed(self):
+        self.btn_connect.setEnabled(True)
+        self.btn_connect.setText("Connect")
+        self.btn_connect.setStyleSheet("background-color: #28a745; color: white; font-weight: bold;")
+        self.video_label.setText("Connection Failed. Check IP/Ports.")
+
+    def on_connection_disconnected(self):
+        # 【核心修复】：必须在主线程中停止 Timer，消除 killTimer 警告
+        self.worker.stop_timers()
+        
+        self.btn_connect.setEnabled(True)
+        self.btn_connect.setText("Connect")
+        self.btn_connect.setStyleSheet("background-color: #28a745; color: white; font-weight: bold;")
+        self.ip_input.setEnabled(True)
+        self.port_input.setEnabled(True)
+        self.rtsp_port_input.setEnabled(True)
+        self.video_label.setText("Disconnected. Modify IP/Ports and click Connect.")
+        self.video_label.clear()
+
+    def on_screenshot_clicked(self):
+        if self.worker.rtsp: self.worker.take_screenshot()
+        else: self.append_log("⚠️ Not connected.")
+
+    def on_record_clicked(self):
+        if self.worker.rtsp:
+            if not self.worker._is_recording:
+                self.worker.start_recording()
+                if self.worker._is_recording:
+                    self.btn_record.setText("⏹️ Stop Record")
+                    self.btn_record.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold;")
+            else:
+                self.worker.stop_recording()
+                self.btn_record.setText("🔴 Start Record")
+                self.btn_record.setStyleSheet("background-color: #5bc0de; color: white; font-weight: bold;")
+        else: self.append_log("⚠️ Not connected.")
+
+    def update_video_frame(self, frame):
+        if self._freeze_video: return 
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        qt_img = QImage(rgb.data, w, h, ch*w, QImage.Format_RGB888)
+        pix = QPixmap.fromImage(qt_img).scaled(self.video_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.video_label.setPixmap(pix)
+        self._pixmap_w, self._pixmap_h, self._frame_w, self._frame_h = pix.width(), pix.height(), w, h
+
+    def update_status_panel(self, s):
+        self.lbl_yaw.setText(f"{s['yaw']:.1f}°"); self.lbl_pitch.setText(f"{s['pitch']:.1f}°")
+        self.lbl_zoom.setText(f"{s['zoom']:.1f}x"); self.lbl_mode.setText({0:"LOCK",1:"FOLLOW",2:"FPV"}.get(s['mode'],"UNK"))
+    def append_log(self, msg): self.txt_log.append(msg)
+    def on_set_angles_clicked(self):
+        if self._app_state != 'IDLE': self.stop_tracking_all()
+        self.worker.set_angles(self.spin_yaw.value(), self.spin_pitch.value())
+
+    def _update_ui_for_state(self):
+        if self._app_state == 'TRACKING':
+            self.btn_track.setText("Stop Tracking (ESC)")
+            self.btn_track.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold; font-size: 14px;")
+            self.video_label.setCursor(Qt.CrossCursor)
+        elif self._app_state == 'SELECTING': pass
+        else:
+            self.btn_track.setText("Start Tracking (Drag on Video)")
+            self.btn_track.setStyleSheet("background-color: #f0ad4e; color: white; font-weight: bold; font-size: 14px;")
+            self.video_label.setCursor(Qt.ArrowCursor)
+
+    def toggle_tracking_mode(self):
+        if self._app_state != 'IDLE': self.stop_tracking_all()
+        else: self.append_log("🖱️ Drag to select..."); self.video_label.setCursor(Qt.CrossCursor)
+
+    def stop_tracking_all(self):
+        self._app_state = 'IDLE'; self._freeze_video = False
+        self.worker.stop_tracking(); self._update_ui_for_state()
+
+    def on_drag_started(self):
+        self._was_tracking_before_drag = (self._app_state == 'TRACKING')
+        self._freeze_video = True; self._app_state = 'SELECTING'
+
+    def on_roi_selected(self, x1, y1, w, h):
+        self._freeze_video = False  
+        if self._was_tracking_before_drag:
+            self.worker.stop_tracking(); self.append_log("🔄 Interrupting old...")
+        else: self.append_log("📸 ROI selected.")
+        if self._pixmap_w == 0: return
+        lw, lh = self.video_label.width(), self.video_label.height()
+        ox, oy = (lw - self._pixmap_w)/2, (lh - self._pixmap_h)/2
+        px1, py1 = max(0, x1-ox), max(0, y1-oy)
+        px2, py2 = min(self._pixmap_w, px1+w), min(self._pixmap_h, py1+h)
+        fx1, fy1 = int(px1*(self._frame_w/self._pixmap_w)), int(py1*(self._frame_h/self._pixmap_h))
+        fx2, fy2 = int(px2*(self._frame_w/self._pixmap_w)), int(py2*(self._frame_h/self._pixmap_h))
+        fw, fh = fx2-fx1, fy2-fy1
+        if fw > 10 and fh > 10:
+            self._app_state = 'TRACKING'; self._update_ui_for_state() 
+            self.worker.init_tracker(fx1, fy1, fw, fh)
+        else:
+            self.append_log("⚠️ Too small."); self._app_state = 'IDLE'; self._update_ui_for_state()
+
+    def on_label_clicked(self, x, y):
+        if self._app_state != 'IDLE' or self._pixmap_w == 0: return
+        lw, lh = self.video_label.width(), self.video_label.height()
+        ox, oy = (lw - self._pixmap_w)/2, (lh - self._pixmap_h)/2
+        px, py = x-ox, y-oy
+        if 0 <= px <= self._pixmap_w and 0 <= py <= self._pixmap_h:
+            fx, fy = px*(self._frame_w/self._pixmap_w), py*(self._frame_h/self._pixmap_h)
+            self.start_click_move(fx, fy)
+
+    def start_click_move(self, cx, cy):
+        W, H = self._frame_w, self._frame_h
+        nx, ny = (cx - W/2)/(W/2), (cy - H/2)/(H/2)
+        ys, ps = int(-nx*20), int(-ny*20)
+        self.append_log(f"🖱️ Click: Yaw:{ys}, Pitch:{ps}")
+        self._move_timer = QTimer(); self._move_timer.timeout.connect(lambda: self._on_move_timer(ys, ps))
+        self._move_steps = 30; self._move_timer.start(50)
+
+    def _on_move_timer(self, y, p):
+        if self._move_steps > 0: self.worker.set_gimbal_speed(y, p); self._move_steps -= 1
+        else: self.worker.set_gimbal_speed(0, 0); self._move_timer.stop()
+
+    def keyPressEvent(self, event):
+        k = event.key()
+        if k == Qt.Key_T: self.toggle_tracking_mode(); return
+        if k == Qt.Key_Escape:
+            if self._app_state != 'IDLE': self.stop_tracking_all()
+            return
+        if self._app_state != 'IDLE': return
+        if k == Qt.Key_W: self.worker.set_gimbal_speed(0, 30)
+        elif k == Qt.Key_S: self.worker.set_gimbal_speed(0, -30)
+        elif k == Qt.Key_A: self.worker.set_gimbal_speed(30, 0)
+        elif k == Qt.Key_D: self.worker.set_gimbal_speed(-30, 0)
+        elif k in [Qt.Key_Plus, Qt.Key_Equal]: self.worker.set_zoom(1)
+        elif k in [Qt.Key_Minus, Qt.Key_Underscore]: self.worker.set_zoom(-1)
+        elif k == Qt.Key_1: self.worker.set_mode(1)
+        elif k == Qt.Key_2: self.worker.set_mode(2)
+        elif k == Qt.Key_3: self.worker.set_mode(3)
+        elif k == Qt.Key_C: self.worker.center_gimbal()
+        elif k == Qt.Key_Space: self.worker.emergency_stop()
+
+    def keyReleaseEvent(self, event):
+        if self._app_state != 'IDLE': return
+        k = event.key()
+        if k in [Qt.Key_W, Qt.Key_S, Qt.Key_A, Qt.Key_D]: self.worker.set_gimbal_speed(0, 0)
+        elif k in [Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus, Qt.Key_Underscore]: self.worker.set_zoom(0)
+
+    def closeEvent(self, event):
+        self.worker.cleanup()
+        event.accept()
+        os._exit(0)
+
+if __name__ == "__main__":
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    app = QApplication(sys.argv); app.setFont(QFont("Segoe UI", 10))
+    MainWindow().show(); sys.exit(app.exec_())

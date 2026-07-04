@@ -177,12 +177,12 @@
             <div class="card" style="grid-column: span 2;">
                 <h2>📺 视频流</h2>
                 <div class="video-container">
-                    <video id="videoPlayer" autoplay muted playsinline></video>
+                    <canvas id="videoCanvas"></canvas>
                 </div>
                 <div style="margin-top: 10px;">
-                    <button class="btn btn-primary" onclick="startVideo()">▶ 启动视频</button>
-                    <button class="btn btn-danger" onclick="stopVideo()">⏹ 停止视频</button>
-                    <input type="text" id="rtspUrl" value="rtsp://192.168.144.25:8554/main.264" style="margin-left: 10px; width: 300px; padding: 8px; border-radius: 6px; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.2); color: #fff;">
+                    <button class="btn btn-success" onclick="startVideo()" id="btnStartVideo">▶ 启动视频</button>
+                    <button class="btn btn-danger" onclick="stopVideo()" id="btnStopVideo" disabled>⏹ 停止视频</button>
+                    <span id="videoStatus" style="margin-left: 10px; font-size: 12px; color: #aaa;">未连接</span>
                 </div>
             </div>
 
@@ -372,23 +372,80 @@
             }
         }
 
-        let videoElement = null;
+let videoElement = null;
+        let videoWS = null;
+        let videoRunning = false;
+        
         async function startVideo() {
-            const url = document.getElementById('rtspUrl').value;
-            log(`启动视频流：${url}`);
+            log('正在启动 WebSocket 视频流...');
             
-            // 尝试使用 MSE 或简单显示
-            const video = document.getElementById('videoPlayer');
-            video.src = url;
-            video.play().catch(e => log(`视频播放失败：${e.message}`, 'warning'));
-            log('✅ 视频流已启动', 'success');
+            try {
+                const wsUrl = 'ws://localhost:8082/api/ws';
+                videoWS = new WebSocket(wsUrl);
+                videoWS.binaryType = 'arraybuffer';
+                
+                videoWS.onopen = () => {
+                    log('✅ 视频 WebSocket 已连接', 'success');
+                    videoRunning = true;
+                    document.getElementById('videoStatus').textContent = '🟢 已连接';
+                    document.getElementById('btnStartVideo').disabled = true;
+                    document.getElementById('btnStopVideo').disabled = false;
+                };
+                
+                videoWS.onmessage = (event) => {
+                    if (!videoRunning) return;
+                    
+                    const canvas = document.getElementById('videoCanvas');
+                    const ctx = canvas.getContext('2d');
+                    
+                    // 创建图片对象
+                    const blob = new Blob([event.data], { type: 'image/jpeg' });
+                    const img = new Image();
+                    
+                    img.onload = () => {
+                        // 设置 canvas 尺寸匹配视频
+                        canvas.width = img.width;
+                        canvas.height = img.height;
+                        // 绘制帧
+                        ctx.drawImage(img, 0, 0);
+                    };
+                    
+                    img.src = URL.createObjectURL(blob);
+                };
+                
+                videoWS.onerror = (error) => {
+                    log(`❌ 视频 WebSocket 错误`, 'error');
+                    console.error(error);
+                };
+                
+                videoWS.onclose = () => {
+                    log('视频 WebSocket 已关闭', 'warning');
+                    videoRunning = false;
+                    document.getElementById('videoStatus').textContent = '🔴 已断开';
+                    document.getElementById('btnStartVideo').disabled = false;
+                    document.getElementById('btnStopVideo').disabled = true;
+                };
+                
+            } catch (e) {
+                log(`启动视频失败：${e.message}`, 'error');
+            }
         }
-
+        
         function stopVideo() {
-            const video = document.getElementById('videoPlayer');
-            video.pause();
-            video.src = '';
+            if (videoWS) {
+                videoWS.close();
+                videoWS = null;
+            }
+            videoRunning = false;
             log('⏹ 视频流已停止', 'warning');
+            document.getElementById('videoStatus').textContent = '未连接';
+            document.getElementById('btnStartVideo').disabled = false;
+            document.getElementById('btnStopVideo').disabled = true;
+            
+            // 清空 canvas
+            const canvas = document.getElementById('videoCanvas');
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
         }
 
         async function getStatus() {

@@ -1,0 +1,4 @@
+PyQt5==5.15.11
+opencv-contrib-python==4.10.0.84
+numpy<2
+imutils==0.5.4
