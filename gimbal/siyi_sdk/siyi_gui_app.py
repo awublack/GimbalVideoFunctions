@@ -1,23 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-SIYI Gimbal Pro - 智能跟踪控制程序 (v1.3 - 丢失即重新初始化)
+SIYI Gimbal Pro - 智能跟踪控制程序 (v2.5 - 修复键盘优先逻辑)
 =============================================================
 功能特性：
-1. RTSP 帧队列丢弃旧帧，消除延迟累积
-2. 实时 PID 调参面板（KP/KD/KI/死区/最大速度）
-3. 右侧面板可滚动（垂直+水平），适应小屏幕
-4. 断线自动重连（RTSP + SDK），增强鲁棒性
-5. 实时 FPS 显示，便于性能监控
-6. 动态死区（1.5%~4.5%），过渡平滑
-7. 一键恢复默认 PID 参数，保存/加载用户参数
-8. 日志带时间戳，方便排查问题
-9. 快捷键：F1 帮助，R 重置跟踪器，P 暂停视频
-10. 紧急停止时自动停止录制并清空指令
-11. 积分项 (KI) 消除稳态误差，积分限幅防饱和
-12. 动态速度上限，越靠近目标速度越小，防止过冲
-13. 移除遮挡检测，状态仅 TRACKING / SEARCHING
-14. 搜索时显示灰色虚线框 "LAST KNOWN"（保留但不再使用）
-15. 【核心修改】跟踪丢失后立即用当前框重新初始化，不再搜索
+1. 【核心修复】彻底解决 WASD 无法暂停 PID 的问题：将方向键处理移至状态拦截之前。
+2. 键盘控制优先：按下 WASD 时暂停 PID 跟踪，松开后自动恢复。
+3. 鼠标点击左右方向修正：点击画面右侧时云台正确向右转。
+4. 死区大小基于跟踪框宽度的比例。
+5. 支持鼠标滚轮控制 Zoom In / Zoom Out。
+6. 引入完整 PID 控制（比例P + 积分I + 微分D）。
+7. 角度闭环映射：像素误差转换为角度误差，经过 PID 计算输出速度指令。
+8. 基于 time.monotonic() 计算真实 dt。
+9. 积分限幅 + 误差 EMA 平滑。
+10. RTSP 帧队列丢弃旧帧。
+11. 实时调参面板，支持保存/加载。
+12. 断线自动重连，实时 FPS 显示。
+13. 快捷键：F1 帮助，R 重置跟踪器，P 暂停视频。
+14. 跟踪丢失后立即用当前框重新初始化。
 """
 
 import sys
@@ -30,7 +29,6 @@ import json
 from datetime import datetime
 from collections import deque
 
-# 【环境净化】
 os.environ["OPENCV_FFMPEG_DEBUG"] = "0"
 os.environ["QT_LOGGING_RULES"] = "*.debug=false;qt.qpa.*=false"
 os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
@@ -54,7 +52,7 @@ from siyi_sdk import SIYISDK
 from stream import SIYIRTSP
 
 # ==========================================
-# 0. 核心：目标指纹验证器（保留但不再用于搜索）
+# 0. 核心：目标指纹验证器
 # ==========================================
 class TargetVerifier:
     def __init__(self):
@@ -88,31 +86,6 @@ class TargetVerifier:
         distance = cv2.compareHist(self.hist, hist, cv2.HISTCMP_BHATTACHARYYA)
         return 1.0 - distance
 
-    # 搜索方法保留但不再调用
-    def search_target_local(self, frame, prev_bbox, scale_factor=3.0):
-        if self.hist is None: return None, 0.0
-        x, y, w, h = [int(v) for v in prev_bbox]
-        search_w = int(w * scale_factor)
-        search_h = int(h * scale_factor)
-        search_x = max(0, x - (search_w - w) // 2)
-        search_y = max(0, y - (search_h - h) // 2)
-        search_x = min(search_x, frame.shape[1] - search_w)
-        search_y = min(search_y, frame.shape[0] - search_h)
-        if search_w <= 0 or search_h <= 0: return None, 0.0
-        roi = frame[search_y:search_y+search_h, search_x:search_x+search_w]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        backproj = cv2.calcBackProject([hsv], [0], self.hist, self.range, 1)
-        local_x = x - search_x
-        local_y = y - search_y
-        track_window = (local_x, local_y, w, h)
-        ret, track_window = cv2.CamShift(backproj, track_window, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 1))
-        new_x, new_y, new_w, new_h = track_window
-        new_bbox = (new_x + search_x, new_y + search_y, new_w, new_h)
-        sim = self.verify(frame, new_bbox)
-        if sim > 0.40:
-            return new_bbox, sim
-        return None, sim
-
 # ==========================================
 # 1. 自定义可交互的 QLabel
 # ==========================================
@@ -120,6 +93,8 @@ class TrackingLabel(QLabel):
     clicked = pyqtSignal(int, int)
     roi_selected = pyqtSignal(int, int, int, int)
     drag_started = pyqtSignal()
+    zoom_in = pyqtSignal()
+    zoom_out = pyqtSignal()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -157,6 +132,13 @@ class TrackingLabel(QLabel):
             self.update()
         super().mouseReleaseEvent(event)
 
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta > 0:
+            self.zoom_in.emit()
+        elif delta < 0:
+            self.zoom_out.emit()
+
     def paintEvent(self, event):
         super().paintEvent(event)
         if self._is_dragging and self._start_pos and self._end_pos:
@@ -165,7 +147,7 @@ class TrackingLabel(QLabel):
             painter.drawRect(QRect(self._start_pos, self._end_pos).normalized())
 
 # ==========================================
-# 2. 后端核心逻辑
+# 2. 后端核心逻辑 (键盘优先控制)
 # ==========================================
 class CameraWorker(QObject):
     frame_signal = pyqtSignal(np.ndarray)
@@ -188,23 +170,10 @@ class CameraWorker(QObject):
         self._tracker_type = "CSRT"
 
         self._verifier = TargetVerifier()
-        self._track_state = 'NORMAL'          # 仅用于显示，实际不进入SEARCHING
+        self._track_state = 'NORMAL'
         self._last_good_bbox = None
         self._lost_frames = 0
-        self._max_lost_frames = 150           # 保留但不再使用
         self._frame_count = 0
-        self._is_first_control_frame = True
-
-        self._prev_error_x = 0.0
-        self._prev_error_y = 0.0
-        self._smooth_yaw_speed = 0.0
-        self._smooth_pitch_speed = 0.0
-
-        # 积分项
-        self._integral_x = 0.0
-        self._integral_y = 0.0
-        self.INTEGRAL_LIMIT = 0.5
-
         self._smooth_sim = 1.0
 
         self.is_image_flipped = False
@@ -212,12 +181,10 @@ class CameraWorker(QObject):
         self._video_writer = None
         self._record_filename = ""
 
-        # FPS 统计
         self._fps_counter = 0
         self._fps_timer = time.monotonic()
         self.current_fps = 0.0
 
-        # 断线重连
         self._reconnect_attempts = 0
         self._max_reconnect_attempts = 3
         self._reconnect_timer = QTimer()
@@ -229,13 +196,11 @@ class CameraWorker(QObject):
         self._status_timer = QTimer()
         self._status_timer.timeout.connect(self.update_status)
 
-        # ---------- 性能优化 ----------
         self._use_resize_tracking = True
         self._tracking_resize_width = 640
         self._resize_scale = 1.0
         self._tracker_bbox_resized = None
 
-        # 平台自适应
         if sys.platform == 'win32':
             self._tracker_type = "KCF"
             self._log_signal_emit("Windows 平台自动选用 KCF 跟踪器（轻量）")
@@ -243,80 +208,87 @@ class CameraWorker(QObject):
             self._tracker_type = "CSRT"
             self._log_signal_emit("Linux 平台自动选用 CSRT 跟踪器（高精度）")
 
-        # ---- PID 参数 ----
-        # 平台默认值
-        self.KP_YAW = 1.8
-        self.KD_YAW = 0.6
+        self.K_PX_TO_DEG_YAW = 20.0    
+        self.K_PX_TO_DEG_PITCH = 15.0  
+        
+        self.KP_YAW = 1.5
         self.KI_YAW = 0.05
-        self.KP_PITCH = 1.5
-        self.KD_PITCH = 0.2
+        self.KD_YAW = 0.2
+        
+        self.KP_PITCH = 1.2
         self.KI_PITCH = 0.05
+        self.KD_PITCH = 0.1
+        
         if sys.platform == 'win32':
-            self.KP_YAW = 1.5
-            self.KD_YAW = 0.8
-            self.KP_PITCH = 1.2
-            self.KD_PITCH = 0.4
+            self.KP_YAW = 1.2
             self.KI_YAW = 0.03
+            self.KD_YAW = 0.15
+            self.KP_PITCH = 1.0
             self.KI_PITCH = 0.03
+            self.KD_PITCH = 0.08
 
         self.MAX_SPEED_YAW = 60
         self.MAX_SPEED_PITCH = 40
-        self.DEADZONE_MIN = 0.015
-        self.DEADZONE_MAX = 0.045
-        self.AREA_RATIO_MIN = 0.02
-        self.AREA_RATIO_MAX = 0.10
-        self.SMOOTH_ALPHA = 0.5
+        
+        self.DEADZONE_RATIO_MIN = 0.05
+        self.DEADZONE_RATIO_MAX = 0.15
+        
+        self.SMOOTH_ALPHA = 0.6       
+        self.ERROR_ALPHA = 0.7        
+        self.INTEGRAL_LIMIT = 15.0    
 
-        # 保存默认参数（用于恢复）
+        self._integral_yaw = 0.0
+        self._integral_pitch = 0.0
+        self._prev_err_yaw = 0.0
+        self._prev_err_pitch = 0.0
+        self._smooth_err_yaw = 0.0
+        self._smooth_err_pitch = 0.0
+        self._smooth_yaw_speed = 0.0
+        self._smooth_pitch_speed = 0.0
+        self._last_pid_time = time.monotonic()
+
+        # ★ 手动控制标志位
+        self._manual_control_active = False
+
         self._default_params = {
-            'KP_YAW': self.KP_YAW, 'KD_YAW': self.KD_YAW, 'KI_YAW': self.KI_YAW,
-            'KP_PITCH': self.KP_PITCH, 'KD_PITCH': self.KD_PITCH, 'KI_PITCH': self.KI_PITCH,
+            'K_PX_TO_DEG_YAW': self.K_PX_TO_DEG_YAW, 'K_PX_TO_DEG_PITCH': self.K_PX_TO_DEG_PITCH,
+            'KP_YAW': self.KP_YAW, 'KI_YAW': self.KI_YAW, 'KD_YAW': self.KD_YAW,
+            'KP_PITCH': self.KP_PITCH, 'KI_PITCH': self.KI_PITCH, 'KD_PITCH': self.KD_PITCH,
             'MAX_SPEED_YAW': self.MAX_SPEED_YAW, 'MAX_SPEED_PITCH': self.MAX_SPEED_PITCH,
-            'DEADZONE_MIN': self.DEADZONE_MIN, 'DEADZONE_MAX': self.DEADZONE_MAX
+            'DEADZONE_RATIO_MIN': self.DEADZONE_RATIO_MIN, 'DEADZONE_RATIO_MAX': self.DEADZONE_RATIO_MAX,
+            'SMOOTH_ALPHA': self.SMOOTH_ALPHA, 'ERROR_ALPHA': self.ERROR_ALPHA
         }
 
-        # 加载保存的用户参数
         self._load_params()
 
-    # ---------- 参数保存 / 加载 ----------
+    def set_manual_control(self, active):
+        """设置手动控制状态，True 时暂停 PID 输出"""
+        self._manual_control_active = active
+
     def save_params(self):
-        params = {
-            'KP_YAW': self.KP_YAW,
-            'KD_YAW': self.KD_YAW,
-            'KI_YAW': self.KI_YAW,
-            'KP_PITCH': self.KP_PITCH,
-            'KD_PITCH': self.KD_PITCH,
-            'KI_PITCH': self.KI_PITCH,
-            'MAX_SPEED_YAW': self.MAX_SPEED_YAW,
-            'MAX_SPEED_PITCH': self.MAX_SPEED_PITCH,
-            'DEADZONE_MIN': self.DEADZONE_MIN,
-            'DEADZONE_MAX': self.DEADZONE_MAX
-        }
+        params = {k: getattr(self, k) for k in self._default_params.keys()}
         file_path = os.path.join(APP_DIR, 'pid_params.json')
         try:
             with open(file_path, 'w') as f:
                 json.dump(params, f, indent=2)
-            self.log_signal.emit(f"✅ PID parameters saved to {file_path}")
+            self.log_signal.emit(f"✅ Parameters saved to {file_path}")
         except Exception as e:
             self.log_signal.emit(f"❌ Failed to save params: {e}")
 
     def _load_params(self):
         file_path = os.path.join(APP_DIR, 'pid_params.json')
-        if not os.path.exists(file_path):
-            return
+        if not os.path.exists(file_path): return
         try:
             with open(file_path, 'r') as f:
                 params = json.load(f)
             for key, val in params.items():
-                if hasattr(self, key):
-                    setattr(self, key, val)
-            self.log_signal_emit(f"✅ Loaded PID params from {file_path}")
+                if hasattr(self, key): setattr(self, key, val)
+            self._log_signal_emit(f"✅ Loaded params from {file_path}")
         except Exception as e:
-            self.log_signal_emit(f"⚠️ Failed to load PID params: {e}")
+            self._log_signal_emit(f"⚠️ Failed to load params: {e}")
 
     def _log_signal_emit(self, msg):
-        if hasattr(self, 'log_signal'):
-            self.log_signal.emit(msg)
+        if hasattr(self, 'log_signal'): self.log_signal.emit(msg)
 
     def start_timers(self):
         self._frame_timer.start(30)
@@ -328,13 +300,11 @@ class CameraWorker(QObject):
 
     def toggle_image_flip(self):
         self.is_image_flipped = not self.is_image_flipped
-        state = "ON (180° Rotation & Axis Inversion)" if self.is_image_flipped else "OFF"
+        state = "ON (180° Rotation)" if self.is_image_flipped else "OFF"
         self.log_signal.emit(f"🔄 Image Flip: {state}")
 
     def connect_and_start(self, ip, port, rtsp_url):
-        self._ip = ip
-        self._port = port
-        self._rtsp_url = rtsp_url
+        self._ip, self._port, self._rtsp_url = ip, port, rtsp_url
         self._do_connect()
 
     def _do_connect(self):
@@ -343,9 +313,7 @@ class CameraWorker(QObject):
             if self._is_recording: self.stop_recording()
             if self._tracking_mode: self.stop_tracking()
 
-            if self.rtsp:
-                self.rtsp._stopped = True
-                self.rtsp = None
+            if self.rtsp: self.rtsp._stopped = True; self.rtsp = None
             if self.cam:
                 self.cam._stop = True
                 try: self.cam._socket.close()
@@ -355,7 +323,7 @@ class CameraWorker(QObject):
             self.log_signal.emit(f"Initializing SIYI SDK ({self._ip}:{self._port})...")
             self.cam = SIYISDK(server_ip=self._ip, port=self._port, debug=False)
             if not self.cam.connect(maxWaitTime=5.0, maxRetries=3):
-                self.log_signal.emit("❌ Failed to connect to camera.")
+                self.log_signal.emit("❌ Failed to connect.")
                 self.connection_failed_signal.emit()
                 self._schedule_reconnect()
                 return
@@ -365,13 +333,8 @@ class CameraWorker(QObject):
             self.log_signal.emit(f"📷 {cam_str} | FW: {self.cam.getFirmwareVersion()}")
 
             base = self._rtsp_url.split(':')[2].split('/')[0]
-            paths = [
-                self._rtsp_url,
-                f"rtsp://{self._ip}:{base}/main.264",
-                f"rtsp://{self._ip}:{base}/live.264",
-                f"rtsp://{self._ip}:{base}/video1",
-                f"rtsp://{self._ip}:{base}/stream.264"
-            ]
+            paths = [self._rtsp_url, f"rtsp://{self._ip}:{base}/main.264", f"rtsp://{self._ip}:{base}/live.264",
+                     f"rtsp://{self._ip}:{base}/video1", f"rtsp://{self._ip}:{base}/stream.264"]
             paths = list(dict.fromkeys(paths))
 
             self.rtsp = None
@@ -398,7 +361,6 @@ class CameraWorker(QObject):
             time.sleep(1.0)
             self.log_signal.emit("✅ Ready. Drag to track.")
             self.connection_success_signal.emit()
-
         except Exception as e:
             self.log_signal.emit(f"❌ Fatal Error: {e}")
             self.connection_failed_signal.emit()
@@ -411,7 +373,7 @@ class CameraWorker(QObject):
             self.log_signal.emit(f"🔄 Reconnect attempt {self._reconnect_attempts} in {delay}s...")
             self._reconnect_timer.start(delay * 1000)
         else:
-            self.log_signal.emit("❌ Max reconnect attempts reached. Please reconnect manually.")
+            self.log_signal.emit("❌ Max reconnect attempts reached.")
             self.connection_disconnected_signal.emit()
 
     def _attempt_reconnect(self):
@@ -425,9 +387,7 @@ class CameraWorker(QObject):
         self._reconnect_timer.stop()
         try:
             self.log_signal.emit("Disconnecting...")
-            if self.rtsp:
-                self.rtsp._stopped = True
-                self.rtsp = None
+            if self.rtsp: self.rtsp._stopped = True; self.rtsp = None
             if self.cam:
                 self.cam._stop = True
                 try: self.cam._socket.close()
@@ -444,9 +404,7 @@ class CameraWorker(QObject):
         self._reconnect_timer.stop()
         if self._is_recording: self.stop_recording()
         if self._tracking_mode: self.stop_tracking()
-        if self.rtsp:
-            self.rtsp._stopped = True
-            self.rtsp = None
+        if self.rtsp: self.rtsp._stopped = True; self.rtsp = None
         if self.cam:
             self.cam._stop = True
             try: self.cam._socket.close()
@@ -489,31 +447,30 @@ class CameraWorker(QObject):
         self._track_state = 'NORMAL'
         self._lost_frames = 0
         self._frame_count = 0
-        self._is_first_control_frame = True
-        self._current_search_loc = None
-
-        self._prev_error_x = 0.0
-        self._prev_error_y = 0.0
+        self._smooth_sim = 1.0
+        
+        self._integral_yaw = 0.0
+        self._integral_pitch = 0.0
+        self._prev_err_yaw = 0.0
+        self._prev_err_pitch = 0.0
+        self._smooth_err_yaw = 0.0
+        self._smooth_err_pitch = 0.0
         self._smooth_yaw_speed = 0.0
         self._smooth_pitch_speed = 0.0
-        self._integral_x = 0.0
-        self._integral_y = 0.0
-
-        self._smooth_sim = 1.0
-
+        self._last_pid_time = time.monotonic()
+        
         self.set_gimbal_speed(0, 0)
 
     def stop_tracking(self):
         self._tracking_mode = False
         self._tracker = None
         self._track_state = 'NORMAL'
-        self._current_search_loc = None
         self._tracker_bbox = None
         self._last_good_bbox = None
         self._tracker_bbox_resized = None
         self.set_gimbal_speed(0, 0)
-        self._integral_x = 0.0
-        self._integral_y = 0.0
+        self._integral_yaw = 0.0
+        self._integral_pitch = 0.0
         self.log_signal.emit("⏹️ Tracking Stopped.")
 
     def reset_tracker(self):
@@ -523,18 +480,17 @@ class CameraWorker(QObject):
             self._tracker = None
             self._lost_frames = 0
             self._track_state = 'NORMAL'
-            self._integral_x = 0.0
-            self._integral_y = 0.0
-            self.log_signal.emit("✅ Tracker reset, re-initializing...")
+            self._integral_yaw = 0.0
+            self._integral_pitch = 0.0
+            self.log_signal.emit("✅ Tracker reset.")
         else:
-            self.log_signal.emit("⚠️ No active tracker to reset.")
+            self.log_signal.emit("⚠️ No active tracker.")
 
     def take_screenshot(self):
         if not self.rtsp: return
         frame = self._get_latest_frame()
         if frame is not None:
-            if self.is_image_flipped:
-                frame = cv2.flip(frame, -1)
+            if self.is_image_flipped: frame = cv2.flip(frame, -1)
             screenshot_dir = os.path.join(APP_DIR, "screenshots")
             os.makedirs(screenshot_dir, exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -546,8 +502,7 @@ class CameraWorker(QObject):
         if not self.rtsp: return
         frame = self._get_latest_frame()
         if frame is not None:
-            if self.is_image_flipped:
-                frame = cv2.flip(frame, -1)
+            if self.is_image_flipped: frame = cv2.flip(frame, -1)
             recording_dir = os.path.join(APP_DIR, "recordings")
             os.makedirs(recording_dir, exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -574,30 +529,24 @@ class CameraWorker(QObject):
         self.log_signal.emit(f"⏹️ Stopped: {self._record_filename}")
 
     def _get_latest_frame(self):
-        if not self.rtsp:
-            return None
+        if not self.rtsp: return None
         last_frame = None
         for _ in range(10):
             frame = self.rtsp.getFrame()
-            if frame is None:
-                break
+            if frame is None: break
             last_frame = frame
         return last_frame
 
-    # ================= 核心处理循环 =================
     def process_stream(self):
-        if not self.cam or not self.rtsp:
-            return
+        if not self.cam or not self.rtsp: return
         if not self.cam._connected:
-            self.log_signal.emit("⚠️ Camera disconnected, attempting reconnect...")
+            self.log_signal.emit("⚠️ Camera disconnected...")
             self._schedule_reconnect()
             return
 
         frame = self._get_latest_frame()
-        if frame is None:
-            return
+        if frame is None: return
 
-        # FPS 统计
         self._fps_counter += 1
         now = time.monotonic()
         if now - self._fps_timer >= 1.0:
@@ -605,11 +554,8 @@ class CameraWorker(QObject):
             self._fps_counter = 0
             self._fps_timer = now
 
-        if self.is_image_flipped:
-            frame = cv2.flip(frame, -1)
-
-        if self._is_recording and self._video_writer:
-            self._video_writer.write(frame)
+        if self.is_image_flipped: frame = cv2.flip(frame, -1)
+        if self._is_recording and self._video_writer: self._video_writer.write(frame)
 
         just_initialized = False
         if self._tracking_mode:
@@ -631,11 +577,7 @@ class CameraWorker(QObject):
                     if self._use_resize_tracking:
                         x0, y0, w0, h0 = self._tracker_bbox
                         scale = 1.0 / self._resize_scale
-                        x_r = int(x0 * scale)
-                        y_r = int(y0 * scale)
-                        w_r = int(w0 * scale)
-                        h_r = int(h0 * scale)
-                        self._tracker_bbox_resized = (x_r, y_r, w_r, h_r)
+                        self._tracker_bbox_resized = (int(x0*scale), int(y0*scale), int(w0*scale), int(h0*scale))
                     else:
                         self._tracker_bbox_resized = self._tracker_bbox
                     self._tracker.init(frame_resized, self._tracker_bbox_resized)
@@ -649,15 +591,10 @@ class CameraWorker(QObject):
 
             if self._tracker and not just_initialized:
                 success, bbox_resized = self._tracker.update(frame_resized)
-
                 if success:
                     x_r, y_r, w_r, h_r = [int(v) for v in bbox_resized]
                     scale = self._resize_scale
-                    x = int(x_r * scale)
-                    y = int(y_r * scale)
-                    w = int(w_r * scale)
-                    h = int(h_r * scale)
-                    bbox_orig = (x, y, w, h)
+                    bbox_orig = (int(x_r*scale), int(y_r*scale), int(w_r*scale), int(h_r*scale))
                 else:
                     bbox_orig = self._tracker_bbox
 
@@ -666,81 +603,54 @@ class CameraWorker(QObject):
                     self._smooth_sim = 0.6 * self._smooth_sim + 0.4 * raw_sim
                 is_similar = self._smooth_sim > 0.45
 
-                # ---------- 核心逻辑：丢失后直接重新初始化 ----------
                 if success and is_similar:
-                    # 正常跟踪
                     if self._track_state != 'NORMAL':
                         self.log_signal.emit("✅ Target Re-acquired!")
                         self._track_state = 'NORMAL'
                         self._lost_frames = 0
-                        self._is_first_control_frame = True
-                        self._integral_x = 0.0
-                        self._integral_y = 0.0
-                        self._current_search_loc = None
-
                     self._tracker_bbox = bbox_orig
                     self._last_good_bbox = bbox_orig
                     self._tracker_bbox_resized = bbox_resized
                     self._control_gimbal(frame, bbox_orig)
                 else:
-                    # 丢失 -> 立即用当前框重新初始化（不再搜索）
                     if self._track_state != 'SEARCHING':
-                        self.log_signal.emit("❌ Tracking Lost! Re-initializing with current bbox...")
-                        self._track_state = 'SEARCHING'   # 短暂显示，实际立即恢复
+                        self.log_signal.emit("❌ Tracking Lost! Re-initializing...")
+                        self._track_state = 'SEARCHING'
                         self.set_gimbal_speed(0, 0)
-                        self._integral_x = 0.0
-                        self._integral_y = 0.0
-
-                    # 强制重新初始化跟踪器（使用当前 _tracker_bbox）
                     bbox_to_use = self._tracker_bbox
                     if bbox_to_use is not None:
                         if self._use_resize_tracking:
                             scale = 1.0 / self._resize_scale
-                            x_r = int(bbox_to_use[0] * scale)
-                            y_r = int(bbox_to_use[1] * scale)
-                            w_r = int(bbox_to_use[2] * scale)
-                            h_r = int(bbox_to_use[3] * scale)
-                            bbox_resized_new = (x_r, y_r, w_r, h_r)
+                            bbox_resized_new = (int(bbox_to_use[0]*scale), int(bbox_to_use[1]*scale), int(bbox_to_use[2]*scale), int(bbox_to_use[3]*scale))
                         else:
                             bbox_resized_new = bbox_to_use
-                        # 重新创建跟踪器并初始化
                         new_tracker, new_name = self._create_tracker()
                         if new_tracker:
                             new_tracker.init(frame_resized, bbox_resized_new)
                             self._tracker = new_tracker
                             self._tracker_name = new_name
                             self._tracker_bbox_resized = bbox_resized_new
-                            # 更新当前框
                             self._tracker_bbox = bbox_to_use
-                            # 不更新 _last_good_bbox，保留原始最后正确位置
                             self._track_state = 'NORMAL'
                             self._lost_frames = 0
-                            self._is_first_control_frame = True
-                            self._current_search_loc = None
-                            self._prev_error_x = 0.0
-                            self._prev_error_y = 0.0
-                            self._integral_x = 0.0
-                            self._integral_y = 0.0
-                            # 提取签名（可选，用于后续验证）
                             self._verifier.extract_signature(frame, self._tracker_bbox)
-                            self.log_signal.emit("🔄 Tracker re-initialized with current bbox.")
+                            self._integral_yaw = 0.0
+                            self._integral_pitch = 0.0
+                            self._prev_err_yaw = 0.0
+                            self._prev_err_pitch = 0.0
+                            self.log_signal.emit("🔄 Tracker re-initialized.")
                         else:
-                            # 若创建失败，停止跟踪
-                            self.log_signal.emit("❌ Failed to re-create tracker, stopping.")
+                            self.log_signal.emit("❌ Failed to re-create tracker.")
                             self.stop_tracking()
                             self.tracking_lost_signal.emit()
 
-        # ---- OSD 绘制 ----
         yaw, pitch, roll = self.cam.getAttitude()
         zoom = self.cam.getCurrentZoomLevel()
         mode_str = {0: "LOCK", 1: "FOLLOW", 2: "FPV"}.get(self.cam.getMotionMode(), "UNK")
 
-        if self._track_state == 'NORMAL':
-            status_text, color = "TRACKING", (0, 255, 0)
-        elif self._track_state == 'SEARCHING':
-            status_text, color = "RE-INITIALIZING...", (0, 0, 255)   # 实际上不会停留
-        else:
-            status_text, color = "IDLE", (128, 128, 128)
+        if self._track_state == 'NORMAL': status_text, color = "TRACKING (PID)", (0, 255, 0)
+        elif self._track_state == 'SEARCHING': status_text, color = "RE-INITIALIZING...", (0, 0, 255)
+        else: status_text, color = "IDLE", (128, 128, 128)
 
         tracker_info = f"{self._tracker_name}" if self._tracking_mode else "N/A"
         cv2.putText(frame, f"FPS: {self.current_fps:.1f}  Tracker: {tracker_info}", (10, 90),
@@ -750,99 +660,77 @@ class CameraWorker(QObject):
         cv2.putText(frame, f"Zoom: {zoom:4.1f}x      Mode: {mode_str}", (10, 60),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
-        # 绘制跟踪框（绿色表示跟踪中，红色仅短暂显示）
         if self._tracker_bbox and self._track_state != 'IDLE' and not just_initialized:
             x, y, w, h = [int(v) for v in self._tracker_bbox]
             cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
 
-        # 不再显示灰色虚线框（因为不再搜索）
-
         if self._is_recording:
             cv2.circle(frame, (frame.shape[1] - 30, 30), 10, (0, 0, 255), -1)
-            cv2.putText(frame, "REC", (frame.shape[1] - 80, 35),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            cv2.putText(frame, "REC", (frame.shape[1] - 80, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
 
         self.frame_signal.emit(frame)
 
-    # ================= 核心控制 (PID + 动态死区 + 积分 + 动态速度) =================
     def _control_gimbal(self, frame, bbox):
+        # ★ 核心：如果处于手动键盘控制状态，直接跳过 PID 输出
+        if self._manual_control_active:
+            return
+
+        now = time.monotonic()
+        dt = now - self._last_pid_time
+        self._last_pid_time = now
+        dt = max(0.001, min(dt, 0.1))
+
         frame_h, frame_w = frame.shape[:2]
         center_x, center_y = frame_w / 2, frame_h / 2
         x, y, w, h = bbox
         target_cx, target_cy = x + w / 2, y + h / 2
+        
+        nx = (target_cx - center_x) / center_x
+        ny = (target_cy - center_y) / center_y
 
-        error_x = target_cx - center_x
-        error_y = target_cy - center_y
-
-        nx = error_x / center_x
-        ny = error_y / center_y
-
-        if self._is_first_control_frame:
-            dnx = 0.0
-            dny = 0.0
-            self._is_first_control_frame = False
+        bbox_half_ratio = w / center_x
+        
+        if bbox_half_ratio < 0.1:
+            deadzone_ratio = self.DEADZONE_RATIO_MIN
+        elif bbox_half_ratio > 0.5:
+            deadzone_ratio = self.DEADZONE_RATIO_MAX
         else:
-            dnx = nx - self._prev_error_x
-            dny = ny - self._prev_error_y
-            dnx = max(-0.1, min(0.1, dnx))
-            dny = max(-0.1, min(0.1, dny))
+            t = (bbox_half_ratio - 0.1) / (0.5 - 0.1)
+            deadzone_ratio = self.DEADZONE_RATIO_MIN + t * (self.DEADZONE_RATIO_MAX - self.DEADZONE_RATIO_MIN)
+        
+        deadzone = deadzone_ratio * bbox_half_ratio
 
-        self._prev_error_x = nx
-        self._prev_error_y = ny
+        err_yaw_deg = nx * self.K_PX_TO_DEG_YAW
+        err_pitch_deg = -ny * self.K_PX_TO_DEG_PITCH
 
-        # 动态死区
-        area_ratio = (w * h) / (frame_w * frame_h)
-        if area_ratio < self.AREA_RATIO_MIN:
-            deadzone = self.DEADZONE_MIN
-        elif area_ratio > self.AREA_RATIO_MAX:
-            deadzone = self.DEADZONE_MAX
-        else:
-            t = (area_ratio - self.AREA_RATIO_MIN) / (self.AREA_RATIO_MAX - self.AREA_RATIO_MIN)
-            deadzone = self.DEADZONE_MIN + t * (self.DEADZONE_MAX - self.DEADZONE_MIN)
+        if abs(nx) < deadzone: err_yaw_deg = 0.0
+        if abs(ny) < deadzone: err_pitch_deg = 0.0
 
-        # 积分项
-        if abs(nx) < deadzone:
-            self._integral_x = 0.0
-        else:
-            self._integral_x += nx
-            self._integral_x = max(-self.INTEGRAL_LIMIT, min(self.INTEGRAL_LIMIT, self._integral_x))
+        self._smooth_err_yaw = self.ERROR_ALPHA * err_yaw_deg + (1 - self.ERROR_ALPHA) * self._smooth_err_yaw
+        self._smooth_err_pitch = self.ERROR_ALPHA * err_pitch_deg + (1 - self.ERROR_ALPHA) * self._smooth_err_pitch
 
-        if abs(ny) < deadzone:
-            self._integral_y = 0.0
-        else:
-            self._integral_y += ny
-            self._integral_y = max(-self.INTEGRAL_LIMIT, min(self.INTEGRAL_LIMIT, self._integral_y))
+        self._integral_yaw += self._smooth_err_yaw * dt
+        self._integral_yaw = max(-self.INTEGRAL_LIMIT, min(self.INTEGRAL_LIMIT, self._integral_yaw))
+        derivative_yaw = (self._smooth_err_yaw - self._prev_err_yaw) / dt
+        yaw_speed = (self.KP_YAW * self._smooth_err_yaw +
+                     self.KI_YAW * self._integral_yaw +
+                     self.KD_YAW * derivative_yaw)
+        self._prev_err_yaw = self._smooth_err_yaw
 
-        # 动态速度上限
-        def dynamic_scale(err_abs):
-            return 0.2 + 0.8 * min(1.0, err_abs / 0.5)
-
-        dyn_max_yaw = self.MAX_SPEED_YAW * dynamic_scale(abs(nx))
-        dyn_max_pitch = self.MAX_SPEED_PITCH * dynamic_scale(abs(ny))
-
-        # 计算 PID 输出
-        if abs(nx) < deadzone:
-            yaw_speed = 0.0
-        else:
-            p_yaw = self.KP_YAW * nx
-            d_yaw = self.KD_YAW * dnx
-            i_yaw = self.KI_YAW * self._integral_x
-            yaw_speed = (p_yaw + d_yaw + i_yaw) * dyn_max_yaw
-
-        if abs(ny) < deadzone:
-            pitch_speed = 0.0
-        else:
-            p_pitch = -self.KP_PITCH * ny
-            d_pitch = -self.KD_PITCH * dny
-            i_pitch = -self.KI_PITCH * self._integral_y
-            pitch_speed = (p_pitch + d_pitch + i_pitch) * dyn_max_pitch
+        self._integral_pitch += self._smooth_err_pitch * dt
+        self._integral_pitch = max(-self.INTEGRAL_LIMIT, min(self.INTEGRAL_LIMIT, self._integral_pitch))
+        derivative_pitch = (self._smooth_err_pitch - self._prev_err_pitch) / dt
+        pitch_speed = (self.KP_PITCH * self._smooth_err_pitch +
+                       self.KI_PITCH * self._integral_pitch +
+                       self.KD_PITCH * derivative_pitch)
+        self._prev_err_pitch = self._smooth_err_pitch
 
         if self.is_image_flipped:
             yaw_speed = -yaw_speed
             pitch_speed = -pitch_speed
 
-        yaw_speed = max(-dyn_max_yaw, min(dyn_max_yaw, yaw_speed))
-        pitch_speed = max(-dyn_max_pitch, min(dyn_max_pitch, pitch_speed))
+        yaw_speed = max(-self.MAX_SPEED_YAW, min(self.MAX_SPEED_YAW, yaw_speed))
+        pitch_speed = max(-self.MAX_SPEED_PITCH, min(self.MAX_SPEED_PITCH, pitch_speed))
 
         self._smooth_yaw_speed = self.SMOOTH_ALPHA * yaw_speed + (1 - self.SMOOTH_ALPHA) * self._smooth_yaw_speed
         self._smooth_pitch_speed = self.SMOOTH_ALPHA * pitch_speed + (1 - self.SMOOTH_ALPHA) * self._smooth_pitch_speed
@@ -860,14 +748,10 @@ class CameraWorker(QObject):
         self.cam.requestCurrentZoomLevel()
         zoom = self.cam.getCurrentZoomLevel()
         if zoom <= 0: zoom = self.cam.getZoomLevel()
-
         self.status_signal.emit({
-            "yaw": self.cam.getAttitude()[0],
-            "pitch": self.cam.getAttitude()[1],
-            "zoom": zoom,
-            "mode": self.cam.getMotionMode(),
-            "record": self.cam.getRecordingState(),
-            "mount": self.cam.getMountingDirection()
+            "yaw": self.cam.getAttitude()[0], "pitch": self.cam.getAttitude()[1],
+            "zoom": zoom, "mode": self.cam.getMotionMode(),
+            "record": self.cam.getRecordingState(), "mount": self.cam.getMountingDirection()
         })
 
     def set_gimbal_speed(self, yaw, pitch):
@@ -893,23 +777,21 @@ class CameraWorker(QObject):
             self.cam.requestGimbalSpeed(0, 0)
             self.cam.requestZoomHold()
             self.stop_tracking()
-            if self._is_recording:
-                self.stop_recording()
-            self.log_signal.emit("⚠️ EMERGENCY STOP (All actions halted)")
+            if self._is_recording: self.stop_recording()
+            self.log_signal.emit("⚠️ EMERGENCY STOP")
 
     def restore_default_params(self):
-        """恢复 PID 参数到平台默认值"""
         for key, val in self._default_params.items():
             setattr(self, key, val)
-        self.log_signal.emit("🔄 PID parameters restored to platform defaults.")
+        self.log_signal.emit("🔄 Parameters restored to defaults.")
 
 # ==========================================
-# 3. 前端 UI（完全保持原样）
+# 3. 前端 UI (彻底修复键盘优先逻辑)
 # ==========================================
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SIYI Gimbal Pro (v1.3 - 丢失即重新初始化)")
+        self.setWindowTitle("SIYI Gimbal Pro (v2.5 - 键盘优先修复)")
         self.resize(1200, 800)
 
         self._app_state = 'IDLE'
@@ -917,6 +799,9 @@ class MainWindow(QMainWindow):
         self._was_tracking_before_drag = False
         self._pixmap_w = self._pixmap_h = self._frame_w = self._frame_h = 0
         self._pause_video = False
+        
+        # 跟踪当前按下的方向键
+        self._active_direction_keys = set()
 
         self.worker = CameraWorker()
         self.worker.frame_signal.connect(self.update_video_frame)
@@ -932,12 +817,10 @@ class MainWindow(QMainWindow):
 
     def init_ui(self):
         self.create_menus()
-
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
 
-        # ---- 左侧视频 ----
         self.video_label = TrackingLabel("Initializing...")
         self.video_label.setAlignment(Qt.AlignCenter)
         self.video_label.setMinimumSize(640, 480)
@@ -946,13 +829,13 @@ class MainWindow(QMainWindow):
         self.video_label.clicked.connect(self.on_label_clicked)
         self.video_label.roi_selected.connect(self.on_roi_selected)
         self.video_label.drag_started.connect(self.on_drag_started)
+        self.video_label.zoom_in.connect(self._on_wheel_zoom_in)
+        self.video_label.zoom_out.connect(self._on_wheel_zoom_out)
         main_layout.addWidget(self.video_label, stretch=3)
 
-        # ---- 右侧面板 ----
         right_panel = QVBoxLayout()
         right_panel.setSpacing(5)
 
-        # 连接设置
         conn_group = QGroupBox("Connection Settings")
         conn_layout = QVBoxLayout()
         row1 = QHBoxLayout()
@@ -985,7 +868,6 @@ class MainWindow(QMainWindow):
         conn_group.setLayout(conn_layout)
         right_panel.addWidget(conn_group)
 
-        # 媒体与显示
         media_group = QGroupBox("Media & Display")
         media_layout = QHBoxLayout()
         self.btn_screenshot = QPushButton("📷 Screenshot")
@@ -999,7 +881,6 @@ class MainWindow(QMainWindow):
         media_group.setLayout(media_layout)
         right_panel.addWidget(media_group)
 
-        # 性能选项
         opt_group = QGroupBox("Performance Options")
         opt_layout = QHBoxLayout()
         self.chk_resize = QCheckBox("Enable resize tracking (640p)")
@@ -1009,129 +890,97 @@ class MainWindow(QMainWindow):
         opt_group.setLayout(opt_layout)
         right_panel.addWidget(opt_group)
 
-        # ===== PID 调参面板 =====
-        pid_group = QGroupBox("PID Tuning (Real-time)")
+        pid_group = QGroupBox("PID Tuning (Angle Loop)")
         pid_group.setCheckable(True)
         pid_group.setChecked(True)
         pid_layout = QGridLayout()
 
-        # 行0：Yaw KP
-        pid_layout.addWidget(QLabel("Yaw KP:"), 0, 0)
-        self.spin_kp_yaw = QDoubleSpinBox()
-        self.spin_kp_yaw.setRange(0.0, 5.0)
-        self.spin_kp_yaw.setSingleStep(0.1)
-        self.spin_kp_yaw.setValue(self.worker.KP_YAW)
-        self.spin_kp_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'KP_YAW', v))
-        pid_layout.addWidget(self.spin_kp_yaw, 0, 1)
+        pid_layout.addWidget(QLabel("K Yaw (°/px):"), 0, 0)
+        self.spin_k_yaw = QDoubleSpinBox()
+        self.spin_k_yaw.setRange(1.0, 50.0); self.spin_k_yaw.setSingleStep(1.0); self.spin_k_yaw.setDecimals(1)
+        self.spin_k_yaw.setValue(self.worker.K_PX_TO_DEG_YAW)
+        self.spin_k_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'K_PX_TO_DEG_YAW', v))
+        pid_layout.addWidget(self.spin_k_yaw, 0, 1)
 
-        # 行1：Yaw KD
-        pid_layout.addWidget(QLabel("Yaw KD:"), 1, 0)
-        self.spin_kd_yaw = QDoubleSpinBox()
-        self.spin_kd_yaw.setRange(0.0, 3.0)
-        self.spin_kd_yaw.setSingleStep(0.1)
-        self.spin_kd_yaw.setValue(self.worker.KD_YAW)
-        self.spin_kd_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'KD_YAW', v))
-        pid_layout.addWidget(self.spin_kd_yaw, 1, 1)
+        pid_layout.addWidget(QLabel("K Pitch (°/px):"), 1, 0)
+        self.spin_k_pitch = QDoubleSpinBox()
+        self.spin_k_pitch.setRange(1.0, 50.0); self.spin_k_pitch.setSingleStep(1.0); self.spin_k_pitch.setDecimals(1)
+        self.spin_k_pitch.setValue(self.worker.K_PX_TO_DEG_PITCH)
+        self.spin_k_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'K_PX_TO_DEG_PITCH', v))
+        pid_layout.addWidget(self.spin_k_pitch, 1, 1)
 
-        # 行2：Yaw KI
-        pid_layout.addWidget(QLabel("Yaw KI:"), 2, 0)
-        self.spin_ki_yaw = QDoubleSpinBox()
-        self.spin_ki_yaw.setRange(0.0, 0.5)
-        self.spin_ki_yaw.setSingleStep(0.01)
-        self.spin_ki_yaw.setDecimals(3)
-        self.spin_ki_yaw.setValue(self.worker.KI_YAW)
-        self.spin_ki_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'KI_YAW', v))
-        pid_layout.addWidget(self.spin_ki_yaw, 2, 1)
+        pid_layout.addWidget(QLabel("Yaw PID (P/I/D):"), 2, 0)
+        yaw_pid_layout = QHBoxLayout()
+        self.spin_kp_yaw = QDoubleSpinBox(); self.spin_kp_yaw.setRange(0.0, 5.0); self.spin_kp_yaw.setSingleStep(0.1); self.spin_kp_yaw.setDecimals(2)
+        self.spin_kp_yaw.setValue(self.worker.KP_YAW); self.spin_kp_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'KP_YAW', v))
+        self.spin_ki_yaw = QDoubleSpinBox(); self.spin_ki_yaw.setRange(0.0, 0.5); self.spin_ki_yaw.setSingleStep(0.01); self.spin_ki_yaw.setDecimals(3)
+        self.spin_ki_yaw.setValue(self.worker.KI_YAW); self.spin_ki_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'KI_YAW', v))
+        self.spin_kd_yaw = QDoubleSpinBox(); self.spin_kd_yaw.setRange(0.0, 2.0); self.spin_kd_yaw.setSingleStep(0.05); self.spin_kd_yaw.setDecimals(2)
+        self.spin_kd_yaw.setValue(self.worker.KD_YAW); self.spin_kd_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'KD_YAW', v))
+        yaw_pid_layout.addWidget(self.spin_kp_yaw); yaw_pid_layout.addWidget(self.spin_ki_yaw); yaw_pid_layout.addWidget(self.spin_kd_yaw)
+        pid_layout.addLayout(yaw_pid_layout, 2, 1)
 
-        # 行3：Pitch KP
-        pid_layout.addWidget(QLabel("Pitch KP:"), 3, 0)
-        self.spin_kp_pitch = QDoubleSpinBox()
-        self.spin_kp_pitch.setRange(0.0, 5.0)
-        self.spin_kp_pitch.setSingleStep(0.1)
-        self.spin_kp_pitch.setValue(self.worker.KP_PITCH)
-        self.spin_kp_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'KP_PITCH', v))
-        pid_layout.addWidget(self.spin_kp_pitch, 3, 1)
+        pid_layout.addWidget(QLabel("Pitch PID (P/I/D):"), 3, 0)
+        pitch_pid_layout = QHBoxLayout()
+        self.spin_kp_pitch = QDoubleSpinBox(); self.spin_kp_pitch.setRange(0.0, 5.0); self.spin_kp_pitch.setSingleStep(0.1); self.spin_kp_pitch.setDecimals(2)
+        self.spin_kp_pitch.setValue(self.worker.KP_PITCH); self.spin_kp_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'KP_PITCH', v))
+        self.spin_ki_pitch = QDoubleSpinBox(); self.spin_ki_pitch.setRange(0.0, 0.5); self.spin_ki_pitch.setSingleStep(0.01); self.spin_ki_pitch.setDecimals(3)
+        self.spin_ki_pitch.setValue(self.worker.KI_PITCH); self.spin_ki_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'KI_PITCH', v))
+        self.spin_kd_pitch = QDoubleSpinBox(); self.spin_kd_pitch.setRange(0.0, 2.0); self.spin_kd_pitch.setSingleStep(0.05); self.spin_kd_pitch.setDecimals(2)
+        self.spin_kd_pitch.setValue(self.worker.KD_PITCH); self.spin_kd_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'KD_PITCH', v))
+        pitch_pid_layout.addWidget(self.spin_kp_pitch); pitch_pid_layout.addWidget(self.spin_ki_pitch); pitch_pid_layout.addWidget(self.spin_kd_pitch)
+        pid_layout.addLayout(pitch_pid_layout, 3, 1)
 
-        # 行4：Pitch KD
-        pid_layout.addWidget(QLabel("Pitch KD:"), 4, 0)
-        self.spin_kd_pitch = QDoubleSpinBox()
-        self.spin_kd_pitch.setRange(0.0, 3.0)
-        self.spin_kd_pitch.setSingleStep(0.1)
-        self.spin_kd_pitch.setValue(self.worker.KD_PITCH)
-        self.spin_kd_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'KD_PITCH', v))
-        pid_layout.addWidget(self.spin_kd_pitch, 4, 1)
+        pid_layout.addWidget(QLabel("Deadzone Ratio (Min/Max):"), 4, 0)
+        dz_layout = QHBoxLayout()
+        self.spin_dz_ratio_min = QDoubleSpinBox()
+        self.spin_dz_ratio_min.setRange(0.01, 0.20); self.spin_dz_ratio_min.setSingleStep(0.01); self.spin_dz_ratio_min.setDecimals(2)
+        self.spin_dz_ratio_min.setValue(self.worker.DEADZONE_RATIO_MIN)
+        self.spin_dz_ratio_min.setToolTip("小目标时，死区 = 跟踪框宽度的此比例（例如 0.05 = 5%）")
+        self.spin_dz_ratio_min.valueChanged.connect(lambda v: setattr(self.worker, 'DEADZONE_RATIO_MIN', v))
+        self.spin_dz_ratio_max = QDoubleSpinBox()
+        self.spin_dz_ratio_max.setRange(0.01, 0.30); self.spin_dz_ratio_max.setSingleStep(0.01); self.spin_dz_ratio_max.setDecimals(2)
+        self.spin_dz_ratio_max.setValue(self.worker.DEADZONE_RATIO_MAX)
+        self.spin_dz_ratio_max.setToolTip("大目标时，死区 = 跟踪框宽度的此比例（例如 0.15 = 15%）")
+        self.spin_dz_ratio_max.valueChanged.connect(lambda v: setattr(self.worker, 'DEADZONE_RATIO_MAX', v))
+        dz_layout.addWidget(self.spin_dz_ratio_min); dz_layout.addWidget(self.spin_dz_ratio_max)
+        pid_layout.addLayout(dz_layout, 4, 1)
 
-        # 行5：Pitch KI
-        pid_layout.addWidget(QLabel("Pitch KI:"), 5, 0)
-        self.spin_ki_pitch = QDoubleSpinBox()
-        self.spin_ki_pitch.setRange(0.0, 0.5)
-        self.spin_ki_pitch.setSingleStep(0.01)
-        self.spin_ki_pitch.setDecimals(3)
-        self.spin_ki_pitch.setValue(self.worker.KI_PITCH)
-        self.spin_ki_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'KI_PITCH', v))
-        pid_layout.addWidget(self.spin_ki_pitch, 5, 1)
+        pid_layout.addWidget(QLabel("Max Speed (Y/P):"), 5, 0)
+        speed_layout = QHBoxLayout()
+        self.spin_max_yaw = QSpinBox(); self.spin_max_yaw.setRange(10, 120); self.spin_max_yaw.setSingleStep(5)
+        self.spin_max_yaw.setValue(self.worker.MAX_SPEED_YAW); self.spin_max_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'MAX_SPEED_YAW', v))
+        self.spin_max_pitch = QSpinBox(); self.spin_max_pitch.setRange(10, 80); self.spin_max_pitch.setSingleStep(5)
+        self.spin_max_pitch.setValue(self.worker.MAX_SPEED_PITCH); self.spin_max_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'MAX_SPEED_PITCH', v))
+        speed_layout.addWidget(self.spin_max_yaw); speed_layout.addWidget(self.spin_max_pitch)
+        pid_layout.addLayout(speed_layout, 5, 1)
 
-        # 行6：Deadzone Min
-        pid_layout.addWidget(QLabel("Deadzone Min:"), 6, 0)
-        self.spin_dz_min = QDoubleSpinBox()
-        self.spin_dz_min.setRange(0.0, 0.1)
-        self.spin_dz_min.setSingleStep(0.005)
-        self.spin_dz_min.setDecimals(3)
-        self.spin_dz_min.setValue(self.worker.DEADZONE_MIN)
-        self.spin_dz_min.valueChanged.connect(lambda v: setattr(self.worker, 'DEADZONE_MIN', v))
-        pid_layout.addWidget(self.spin_dz_min, 6, 1)
+        pid_layout.addWidget(QLabel("Smoothing (Err/Out):"), 6, 0)
+        smooth_layout = QHBoxLayout()
+        self.spin_err_alpha = QDoubleSpinBox(); self.spin_err_alpha.setRange(0.1, 0.99); self.spin_err_alpha.setSingleStep(0.05); self.spin_err_alpha.setDecimals(2)
+        self.spin_err_alpha.setValue(self.worker.ERROR_ALPHA); self.spin_err_alpha.valueChanged.connect(lambda v: setattr(self.worker, 'ERROR_ALPHA', v))
+        self.spin_smooth_alpha = QDoubleSpinBox(); self.spin_smooth_alpha.setRange(0.1, 0.9); self.spin_smooth_alpha.setSingleStep(0.05); self.spin_smooth_alpha.setDecimals(2)
+        self.spin_smooth_alpha.setValue(self.worker.SMOOTH_ALPHA); self.spin_smooth_alpha.valueChanged.connect(lambda v: setattr(self.worker, 'SMOOTH_ALPHA', v))
+        smooth_layout.addWidget(self.spin_err_alpha); smooth_layout.addWidget(self.spin_smooth_alpha)
+        pid_layout.addLayout(smooth_layout, 6, 1)
 
-        # 行7：Deadzone Max
-        pid_layout.addWidget(QLabel("Deadzone Max:"), 7, 0)
-        self.spin_dz_max = QDoubleSpinBox()
-        self.spin_dz_max.setRange(0.0, 0.15)
-        self.spin_dz_max.setSingleStep(0.005)
-        self.spin_dz_max.setDecimals(3)
-        self.spin_dz_max.setValue(self.worker.DEADZONE_MAX)
-        self.spin_dz_max.valueChanged.connect(lambda v: setattr(self.worker, 'DEADZONE_MAX', v))
-        pid_layout.addWidget(self.spin_dz_max, 7, 1)
-
-        # 行8：Max Speed Yaw
-        pid_layout.addWidget(QLabel("Max Yaw (°/s):"), 8, 0)
-        self.spin_max_yaw = QSpinBox()
-        self.spin_max_yaw.setRange(10, 120)
-        self.spin_max_yaw.setSingleStep(5)
-        self.spin_max_yaw.setValue(self.worker.MAX_SPEED_YAW)
-        self.spin_max_yaw.valueChanged.connect(lambda v: setattr(self.worker, 'MAX_SPEED_YAW', v))
-        pid_layout.addWidget(self.spin_max_yaw, 8, 1)
-
-        # 行9：Max Speed Pitch
-        pid_layout.addWidget(QLabel("Max Pitch (°/s):"), 9, 0)
-        self.spin_max_pitch = QSpinBox()
-        self.spin_max_pitch.setRange(10, 80)
-        self.spin_max_pitch.setSingleStep(5)
-        self.spin_max_pitch.setValue(self.worker.MAX_SPEED_PITCH)
-        self.spin_max_pitch.valueChanged.connect(lambda v: setattr(self.worker, 'MAX_SPEED_PITCH', v))
-        pid_layout.addWidget(self.spin_max_pitch, 9, 1)
-
-        # 行10：恢复默认 + 保存参数
         btn_layout = QHBoxLayout()
-        btn_restore = QPushButton("↺ Restore Defaults")
+        btn_restore = QPushButton("↺ Restore")
         btn_restore.clicked.connect(self.worker.restore_default_params)
         btn_restore.clicked.connect(self._sync_spinners_from_worker)
-        btn_layout.addWidget(btn_restore)
-
-        btn_save = QPushButton("💾 Save Parameters")
+        btn_save = QPushButton("💾 Save")
         btn_save.clicked.connect(self.worker.save_params)
-        btn_layout.addWidget(btn_save)
-
-        pid_layout.addLayout(btn_layout, 10, 0, 1, 2)
+        btn_layout.addWidget(btn_restore); btn_layout.addWidget(btn_save)
+        pid_layout.addLayout(btn_layout, 7, 0, 1, 2)
 
         pid_group.setLayout(pid_layout)
         right_panel.addWidget(pid_group)
 
-        # 状态显示
         status_group = QGroupBox("Status & Gimbal Info")
         status_layout = QGridLayout()
         self.lbl_yaw, self.lbl_pitch, self.lbl_zoom, self.lbl_mode = QLabel("0.0"), QLabel("0.0"), QLabel("1.0x"), QLabel("UNK")
         self.lbl_record, self.lbl_mount = QLabel("OFF"), QLabel("Normal")
         self.lbl_fps = QLabel("0.0 FPS")
-
         status_layout.addWidget(QLabel("Yaw:"), 0, 0); status_layout.addWidget(self.lbl_yaw, 0, 1)
         status_layout.addWidget(QLabel("Pitch:"), 1, 0); status_layout.addWidget(self.lbl_pitch, 1, 1)
         status_layout.addWidget(QLabel("Zoom:"), 2, 0); status_layout.addWidget(self.lbl_zoom, 2, 1)
@@ -1142,57 +991,43 @@ class MainWindow(QMainWindow):
         status_group.setLayout(status_layout)
         right_panel.addWidget(status_group)
 
-        # 模式切换
         mode_group = QGroupBox("Gimbal Mode")
         mode_layout = QHBoxLayout()
         self.btn_lock = QPushButton("Lock (1)")
         self.btn_follow = QPushButton("Follow (2)")
         self.btn_fpv = QPushButton("FPV (3)")
         self.btn_center = QPushButton("Center (C)")
-
         self.btn_lock.clicked.connect(lambda: self.worker.set_mode(0))
         self.btn_follow.clicked.connect(lambda: self.worker.set_mode(1))
         self.btn_fpv.clicked.connect(lambda: self.worker.set_mode(2))
         self.btn_center.clicked.connect(self.worker.center_gimbal)
-
-        mode_layout.addWidget(self.btn_lock)
-        mode_layout.addWidget(self.btn_follow)
-        mode_layout.addWidget(self.btn_fpv)
-        mode_layout.addWidget(self.btn_center)
+        mode_layout.addWidget(self.btn_lock); mode_layout.addWidget(self.btn_follow); mode_layout.addWidget(self.btn_fpv); mode_layout.addWidget(self.btn_center)
         mode_group.setLayout(mode_layout)
         right_panel.addWidget(mode_group)
 
-        # 跟踪控制
-        ctrl_group = QGroupBox("Tracking")
-        ctrl_layout = QHBoxLayout()
+        track_group = QGroupBox("Tracking")
+        track_layout = QHBoxLayout()
         self.combo_tracker = QComboBox()
         self.combo_tracker.addItems(["CSRT (Recommended)", "KCF (Balanced)", "MOSSE (Fast)"])
-        if sys.platform == 'win32':
-            self.combo_tracker.setCurrentText("KCF (Balanced)")
-        else:
-            self.combo_tracker.setCurrentText("CSRT (Recommended)")
+        if sys.platform == 'win32': self.combo_tracker.setCurrentText("KCF (Balanced)")
+        else: self.combo_tracker.setCurrentText("CSRT (Recommended)")
         self.combo_tracker.currentTextChanged.connect(self.worker.set_tracker_type)
         self.btn_track = QPushButton("Start Tracking (Drag)")
         self.btn_track.setMinimumHeight(40)
         self.btn_track.setStyleSheet("background-color: #f0ad4e; color: white; font-weight: bold; font-size: 14px;")
-        ctrl_layout.addWidget(self.combo_tracker, 1)
-        ctrl_layout.addWidget(self.btn_track, 1)
-        ctrl_group.setLayout(ctrl_layout)
-        right_panel.addWidget(ctrl_group)
+        track_layout.addWidget(self.combo_tracker, 1); track_layout.addWidget(self.btn_track, 1)
+        track_group.setLayout(track_layout)
+        right_panel.addWidget(track_group)
 
-        # 变焦与急停
         zoom_group = QGroupBox("Zoom & Safety")
         zoom_layout = QHBoxLayout()
         self.btn_zoom_in, self.btn_zoom_out = QPushButton("Zoom In (+)"), QPushButton("Zoom Out (-)")
         self.btn_estop = QPushButton("EMERGENCY STOP (Space)")
         self.btn_estop.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold; font-size: 14px;")
-        zoom_layout.addWidget(self.btn_zoom_in)
-        zoom_layout.addWidget(self.btn_zoom_out)
-        zoom_layout.addWidget(self.btn_estop)
+        zoom_layout.addWidget(self.btn_zoom_in); zoom_layout.addWidget(self.btn_zoom_out); zoom_layout.addWidget(self.btn_estop)
         zoom_group.setLayout(zoom_layout)
         right_panel.addWidget(zoom_group)
 
-        # 日志
         log_group = QGroupBox("Logs")
         log_layout = QVBoxLayout()
         self.txt_log = QTextEdit()
@@ -1203,24 +1038,21 @@ class MainWindow(QMainWindow):
         log_group.setLayout(log_layout)
         right_panel.addWidget(log_group)
 
-        # ---- 右侧滚动区域 ----
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(False)
         scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         right_container = QWidget()
         right_container.setLayout(right_panel)
-        right_container.setMinimumWidth(350)
+        right_container.setMinimumWidth(400)
         scroll_area.setWidget(right_container)
         main_layout.addWidget(scroll_area, stretch=1)
 
-        # ---- 信号连接 ----
         self.btn_connect.clicked.connect(self.on_connect_btn_clicked)
         self.btn_screenshot.clicked.connect(self.on_screenshot_clicked)
         self.btn_record.clicked.connect(self.on_record_clicked)
         self.btn_track.clicked.connect(self.toggle_tracking_mode)
         self.btn_flip.clicked.connect(self.worker.toggle_image_flip)
-
         self.btn_zoom_in.pressed.connect(lambda: self.worker.set_zoom(1))
         self.btn_zoom_in.released.connect(lambda: self.worker.set_zoom(0))
         self.btn_zoom_out.pressed.connect(lambda: self.worker.set_zoom(-1))
@@ -1228,27 +1060,35 @@ class MainWindow(QMainWindow):
         self.btn_estop.clicked.connect(self.worker.emergency_stop)
 
         self._update_ui_for_state()
-
-        # 加载参数后同步 UI 显示
         self._sync_spinners_from_worker()
 
-        # 定期同步 FPS 显示
         self._fps_update_timer = QTimer()
         self._fps_update_timer.timeout.connect(self._update_fps_display)
         self._fps_update_timer.start(500)
 
-    # ----- UI 辅助函数 -----
+    def _on_wheel_zoom_in(self):
+        self.worker.set_zoom(1)
+        QTimer.singleShot(150, lambda: self.worker.set_zoom(0))
+
+    def _on_wheel_zoom_out(self):
+        self.worker.set_zoom(-1)
+        QTimer.singleShot(150, lambda: self.worker.set_zoom(0))
+
     def _sync_spinners_from_worker(self):
+        self.spin_k_yaw.setValue(self.worker.K_PX_TO_DEG_YAW)
+        self.spin_k_pitch.setValue(self.worker.K_PX_TO_DEG_PITCH)
         self.spin_kp_yaw.setValue(self.worker.KP_YAW)
-        self.spin_kd_yaw.setValue(self.worker.KD_YAW)
         self.spin_ki_yaw.setValue(self.worker.KI_YAW)
+        self.spin_kd_yaw.setValue(self.worker.KD_YAW)
         self.spin_kp_pitch.setValue(self.worker.KP_PITCH)
-        self.spin_kd_pitch.setValue(self.worker.KD_PITCH)
         self.spin_ki_pitch.setValue(self.worker.KI_PITCH)
-        self.spin_dz_min.setValue(self.worker.DEADZONE_MIN)
-        self.spin_dz_max.setValue(self.worker.DEADZONE_MAX)
+        self.spin_kd_pitch.setValue(self.worker.KD_PITCH)
+        self.spin_dz_ratio_min.setValue(self.worker.DEADZONE_RATIO_MIN)
+        self.spin_dz_ratio_max.setValue(self.worker.DEADZONE_RATIO_MAX)
         self.spin_max_yaw.setValue(self.worker.MAX_SPEED_YAW)
         self.spin_max_pitch.setValue(self.worker.MAX_SPEED_PITCH)
+        self.spin_err_alpha.setValue(self.worker.ERROR_ALPHA)
+        self.spin_smooth_alpha.setValue(self.worker.SMOOTH_ALPHA)
 
     def _update_fps_display(self):
         self.lbl_fps.setText(f"{self.worker.current_fps:.1f} FPS")
@@ -1261,69 +1101,65 @@ class MainWindow(QMainWindow):
         timestamp = datetime.now().strftime("[%H:%M:%S]")
         self.txt_log.append(f"{timestamp} {msg}")
 
-    # ----- 键盘事件 -----
+    # ==========================================
+    # ★ 核心修复：彻底重写按键事件逻辑
+    # ==========================================
     def keyPressEvent(self, event):
         k = event.key()
-        if k == Qt.Key_F11:
-            self.showFullScreen() if not self.isFullScreen() else self.showNormal()
-            return
-        if k == Qt.Key_F1:
-            self.show_usage_guide()
-            return
-        if k == Qt.Key_T:
-            self.toggle_tracking_mode()
-            return
-        if k == Qt.Key_R:
-            self.worker.reset_tracker()
-            return
+        
+        # 1. 全局快捷键 (不受状态限制)
+        if k == Qt.Key_F11: self.showFullScreen() if not self.isFullScreen() else self.showNormal(); return
+        if k == Qt.Key_F1: self.show_usage_guide(); return
+        if k == Qt.Key_T: self.toggle_tracking_mode(); return
+        if k == Qt.Key_R: self.worker.reset_tracker(); return
         if k == Qt.Key_P:
             self._pause_video = not self._pause_video
             self.append_log(f"⏸️ Video {'paused' if self._pause_video else 'resumed'}")
             return
         if k == Qt.Key_Escape:
-            if self.isFullScreen():
-                self.showNormal()
-            elif self._app_state != 'IDLE':
-                self.stop_tracking_all()
+            if self.isFullScreen(): self.showNormal()
+            elif self._app_state != 'IDLE': self.stop_tracking_all()
             return
-        if self._app_state != 'IDLE':
-            return
-        if k == Qt.Key_W:
-            self.worker.set_gimbal_speed(0, 30)
-        elif k == Qt.Key_S:
-            self.worker.set_gimbal_speed(0, -30)
-        elif k == Qt.Key_A:
-            self.worker.set_gimbal_speed(30, 0)
-        elif k == Qt.Key_D:
-            self.worker.set_gimbal_speed(-30, 0)
-        elif k in [Qt.Key_Plus, Qt.Key_Equal]:
-            self.worker.set_zoom(1)
-        elif k in [Qt.Key_Minus, Qt.Key_Underscore]:
-            self.worker.set_zoom(-1)
-        elif k == Qt.Key_1:
-            self.worker.set_mode(0)
-        elif k == Qt.Key_2:
-            self.worker.set_mode(1)
-        elif k == Qt.Key_3:
-            self.worker.set_mode(2)
-        elif k == Qt.Key_C:
-            self.worker.center_gimbal()
-        elif k == Qt.Key_Space:
-            self.worker.emergency_stop()
+            
+        # ★ 2. WASD 手动控制优先 (允许在任何状态下覆盖 PID)
+        if k in [Qt.Key_W, Qt.Key_S, Qt.Key_A, Qt.Key_D]:
+            self._active_direction_keys.add(k)
+            self.worker.set_manual_control(True)  # 立即暂停 PID
+            if k == Qt.Key_W: self.worker.set_gimbal_speed(0, 30)
+            elif k == Qt.Key_S: self.worker.set_gimbal_speed(0, -30)
+            elif k == Qt.Key_A: self.worker.set_gimbal_speed(30, 0)
+            elif k == Qt.Key_D: self.worker.set_gimbal_speed(-30, 0)
+            return  # 处理完方向键直接返回，不执行后续逻辑
+
+        # 3. 其余快捷键仅在 IDLE 状态下生效
+        if self._app_state != 'IDLE': return
+        
+        if k in [Qt.Key_Plus, Qt.Key_Equal]: self.worker.set_zoom(1)
+        elif k in [Qt.Key_Minus, Qt.Key_Underscore]: self.worker.set_zoom(-1)
+        elif k == Qt.Key_1: self.worker.set_mode(0)
+        elif k == Qt.Key_2: self.worker.set_mode(1)
+        elif k == Qt.Key_3: self.worker.set_mode(2)
+        elif k == Qt.Key_C: self.worker.center_gimbal()
+        elif k == Qt.Key_Space: self.worker.emergency_stop()
 
     def keyReleaseEvent(self, event):
-        if self._app_state != 'IDLE':
-            return
         k = event.key()
+        
+        # ★ 核心修复：方向键释放逻辑
         if k in [Qt.Key_W, Qt.Key_S, Qt.Key_A, Qt.Key_D]:
-            self.worker.set_gimbal_speed(0, 0)
-        elif k in [Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus, Qt.Key_Underscore]:
+            self._active_direction_keys.discard(k)
+            if not self._active_direction_keys:
+                self.worker.set_manual_control(False)  # 恢复 PID
+                self.worker.set_gimbal_speed(0, 0)     # 停止云台
+            return
+            
+        if self._app_state != 'IDLE': return
+        
+        if k in [Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus, Qt.Key_Underscore]:
             self.worker.set_zoom(0)
 
-    # ----- 视频显示 -----
     def update_video_frame(self, frame):
-        if self._freeze_video or self._pause_video:
-            return
+        if self._freeze_video or self._pause_video: return
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         qt_img = QImage(rgb.data, w, h, ch*w, QImage.Format_RGB888)
@@ -1331,7 +1167,6 @@ class MainWindow(QMainWindow):
         self.video_label.setPixmap(pix)
         self._pixmap_w, self._pixmap_h, self._frame_w, self._frame_h = pix.width(), pix.height(), w, h
 
-    # ----- 菜单 -----
     def create_menus(self):
         menubar = self.menuBar()
         help_menu = menubar.addMenu('Help (帮助)')
@@ -1347,24 +1182,26 @@ class MainWindow(QMainWindow):
         help_menu.addAction(contact_action)
 
     def show_usage_guide(self):
-        msg = """<b>SIYI Gimbal Pro - 使用帮助 (丢失即重新初始化)</b><br><br>
+        msg = """<b>SIYI Gimbal Pro - 使用帮助 (v2.5)</b><br><br>
+        <b>核心升级：</b><br>
+        - <b>键盘控制绝对优先</b>：按下 WASD 立即暂停 PID，松开后无缝恢复。<br>
+        - <b>鼠标点击方向修正</b>：点击画面右侧时云台正确向右转。<br>
+        - 死区基于跟踪框比例，支持鼠标滚轮变焦，完整 PID 控制。<br><br>
         <b>鼠标操作：</b><br>
         - 左键拖拽：框选目标开始跟踪<br>
-        - 左键单击：云台转向点击点<br><br>
+        - 左键单击：云台转向点击点<br>
+        - 鼠标滚轮：向上滚动放大，向下滚动缩小<br><br>
         <b>键盘快捷键：</b><br>
-        - W/A/S/D：手动控制云台<br>
+        - W/A/S/D：手动控制云台（优先级最高，随时覆盖 PID）<br>
         - +/-：变焦<br>
         - 1/2/3：切换 Lock/Follow/FPV 模式<br>
         - C：云台回中<br>
         - Space：急停（同时停止录像）<br>
         - ESC：停止跟踪 / 退出全屏<br>
-        - R：重置跟踪器（若漂移）<br>
+        - R：重置跟踪器<br>
         - P：暂停/恢复视频显示<br>
         - F1：显示本帮助<br>
-        - F11：全屏切换<br><br>
-        <b>跟踪行为：</b><br>
-        - 跟踪丢失后，立即用当前红色框重新初始化，继续跟踪（不再搜索）<br>
-        - 因此跟踪框始终为绿色（或短暂红色），不会静止不动
+        - F11：全屏切换
         """
         QMessageBox.information(self, "使用帮助", msg)
 
@@ -1378,18 +1215,15 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "协议说明", msg)
 
     def show_contact_info(self):
-        msg = """<b>SIYI Gimbal Pro</b>  v1.3 (丢失即重新初始化)<br>
+        msg = """<b>SIYI Gimbal Pro</b>  v2.5 (键盘优先修复)<br>
         开发者：awublack@126.com<br>
         欢迎反馈问题或建议！
         """
         QMessageBox.information(self, "关于", msg)
 
-    # ----- 连接相关 -----
     def on_connect_btn_clicked(self):
-        if self.btn_connect.text() == "Connect":
-            self.start_connection()
-        else:
-            self.start_disconnect()
+        if self.btn_connect.text() == "Connect": self.start_connection()
+        else: self.start_disconnect()
 
     def start_connection(self):
         ip = self.ip_input.text()
@@ -1397,7 +1231,6 @@ class MainWindow(QMainWindow):
         rtsp_port = self.rtsp_port_input.value()
         rtsp_path = self.rtsp_path_combo.currentText().split(" (")[0]
         rtsp_url = f"rtsp://{ip}:{rtsp_port}/{rtsp_path}"
-
         self.append_log(f"🔄 Connecting to {ip} (Ctrl:{port}, RTSP:{rtsp_url})...")
         self.btn_connect.setEnabled(False)
         self.btn_connect.setText("Connecting...")
@@ -1415,10 +1248,8 @@ class MainWindow(QMainWindow):
         self.btn_connect.setEnabled(True)
         self.btn_connect.setText("Disconnect")
         self.btn_connect.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold;")
-        self.ip_input.setEnabled(False)
-        self.port_input.setEnabled(False)
-        self.rtsp_port_input.setEnabled(False)
-        self.rtsp_path_combo.setEnabled(False)
+        self.ip_input.setEnabled(False); self.port_input.setEnabled(False)
+        self.rtsp_port_input.setEnabled(False); self.rtsp_path_combo.setEnabled(False)
         self.video_label.setText("")
         self.worker.start_timers()
 
@@ -1426,25 +1257,21 @@ class MainWindow(QMainWindow):
         self.btn_connect.setEnabled(True)
         self.btn_connect.setText("Connect")
         self.btn_connect.setStyleSheet("background-color: #28a745; color: white; font-weight: bold;")
-        self.video_label.setText("Connection Failed. Check settings or wait for auto-reconnect.")
+        self.video_label.setText("Connection Failed. Wait for auto-reconnect.")
 
     def on_connection_disconnected(self):
         self.worker.stop_timers()
         self.btn_connect.setEnabled(True)
         self.btn_connect.setText("Connect")
         self.btn_connect.setStyleSheet("background-color: #28a745; color: white; font-weight: bold;")
-        self.ip_input.setEnabled(True)
-        self.port_input.setEnabled(True)
-        self.rtsp_port_input.setEnabled(True)
-        self.rtsp_path_combo.setEnabled(True)
+        self.ip_input.setEnabled(True); self.port_input.setEnabled(True)
+        self.rtsp_port_input.setEnabled(True); self.rtsp_path_combo.setEnabled(True)
         self.video_label.setText("Disconnected. Modify settings and click Connect.")
         self.video_label.clear()
 
     def on_screenshot_clicked(self):
-        if self.worker.rtsp:
-            self.worker.take_screenshot()
-        else:
-            self.append_log("⚠️ Not connected.")
+        if self.worker.rtsp: self.worker.take_screenshot()
+        else: self.append_log("⚠️ Not connected.")
 
     def on_record_clicked(self):
         if self.worker.rtsp:
@@ -1457,8 +1284,7 @@ class MainWindow(QMainWindow):
                 self.worker.stop_recording()
                 self.btn_record.setText("🔴 Start Record")
                 self.btn_record.setStyleSheet("background-color: #5bc0de; color: white; font-weight: bold;")
-        else:
-            self.append_log("⚠️ Not connected.")
+        else: self.append_log("⚠️ Not connected.")
 
     def update_status_panel(self, s):
         self.lbl_yaw.setText(f"{s['yaw']:.1f}°")
@@ -1470,7 +1296,6 @@ class MainWindow(QMainWindow):
         mount_dir = s.get('mount', 1)
         self.lbl_mount.setText({1: "Normal", 2: "Inverted"}.get(mount_dir, "UNK"))
 
-    # ----- 跟踪状态切换 -----
     def _update_ui_for_state(self):
         if self._app_state == 'TRACKING':
             self.btn_track.setText("Stop Tracking (ESC)")
@@ -1482,10 +1307,8 @@ class MainWindow(QMainWindow):
             self.video_label.setCursor(Qt.ArrowCursor)
 
     def toggle_tracking_mode(self):
-        if self._app_state != 'IDLE':
-            self.stop_tracking_all()
-        else:
-            self.append_log("🖱️ Drag to select...")
+        if self._app_state != 'IDLE': self.stop_tracking_all()
+        else: self.append_log("🖱️ Drag to select...")
         self.video_label.setCursor(Qt.CrossCursor)
 
     def stop_tracking_all(self):
@@ -1494,7 +1317,6 @@ class MainWindow(QMainWindow):
         self.worker.stop_tracking()
         self._update_ui_for_state()
 
-    # ----- 鼠标操作 -----
     def on_drag_started(self):
         self._was_tracking_before_drag = (self._app_state == 'TRACKING')
         self._freeze_video = True
@@ -1507,8 +1329,7 @@ class MainWindow(QMainWindow):
             self.append_log("🔄 Interrupting old...")
         else:
             self.append_log("📸 ROI selected.")
-        if self._pixmap_w == 0:
-            return
+        if self._pixmap_w == 0: return
         lw, lh = self.video_label.width(), self.video_label.height()
         ox, oy = (lw - self._pixmap_w)/2, (lh - self._pixmap_h)/2
         px1, py1 = max(0, x1-ox), max(0, y1-oy)
@@ -1526,8 +1347,7 @@ class MainWindow(QMainWindow):
             self._update_ui_for_state()
 
     def on_label_clicked(self, x, y):
-        if self._app_state != 'IDLE' or self._pixmap_w == 0:
-            return
+        if self._app_state != 'IDLE' or self._pixmap_w == 0: return
         lw, lh = self.video_label.width(), self.video_label.height()
         ox, oy = (lw - self._pixmap_w)/2, (lh - self._pixmap_h)/2
         px, py = x-ox, y-oy
@@ -1538,7 +1358,8 @@ class MainWindow(QMainWindow):
     def start_click_move(self, cx, cy):
         W, H = self._frame_w, self._frame_h
         nx, ny = (cx - W/2)/(W/2), (cy - H/2)/(H/2)
-        ys, ps = int(-nx*20), int(-ny*20)
+        ys = int(nx * 20)
+        ps = int(-ny * 20)
         self.append_log(f"🖱️ Click: Yaw:{ys}, Pitch:{ps}")
         self._move_timer = QTimer()
         self._move_timer.timeout.connect(lambda: self._on_move_timer(ys, ps))

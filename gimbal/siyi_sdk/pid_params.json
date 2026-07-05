@@ -1,0 +1,16 @@
+{
+  "K_PX_TO_DEG_YAW": 36.0,
+  "K_PX_TO_DEG_PITCH": 25.0,
+  "KP_YAW": 1.4,
+  "KI_YAW": 0.05,
+  "KD_YAW": 0.2,
+  "KP_PITCH": 1.2,
+  "KI_PITCH": 0.05,
+  "KD_PITCH": 0.1,
+  "MAX_SPEED_YAW": 60,
+  "MAX_SPEED_PITCH": 40,
+  "DEADZONE_RATIO_MIN": 0.05,
+  "DEADZONE_RATIO_MAX": 0.15,
+  "SMOOTH_ALPHA": 0.6,
+  "ERROR_ALPHA": 0.7
+}

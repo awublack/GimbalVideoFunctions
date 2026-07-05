@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SIYI Gimbal Pro - Web</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.min.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #1a1a1a; color: #fff; }
+        .container { display: flex; height: 100vh; }
+        .left-panel { flex: 1; display: flex; flex-direction: column; background: #000; position: relative; }
+        .video-container { flex: 1; position: relative; overflow: hidden; }
+        
+        #video-feed { 
+            width: 100%; 
+            height: 100%; 
+            object-fit: contain; 
+            display: block;
+            user-select: none;
+            -webkit-user-drag: none;
+        }
+        
+        #roi-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 10;
+            cursor: crosshair;
+        }
+        
+        .right-panel { width: 380px; background: #2a2a2a; padding: 15px; overflow-y: auto; }
+        .control-group { margin-bottom: 20px; padding: 15px; background: #333; border-radius: 8px; }
+        .control-group h3 { margin-bottom: 10px; color: #4CAF50; font-size: 14px; }
+        .form-row { display: flex; gap: 10px; margin-bottom: 10px; align-items: center; }
+        .form-row label { flex: 0 0 80px; font-size: 12px; }
+        .form-row input, .form-row select { flex: 1; padding: 5px; background: #444; border: 1px solid #555; color: #fff; border-radius: 4px; }
+        button { padding: 8px 15px; background: #4CAF50; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-size: 12px; margin: 2px; }
+        button:hover { background: #45a049; }
+        button.danger { background: #f44336; }
+        button.danger:hover { background: #da190b; }
+        button.warning { background: #ff9800; }
+        button.warning:hover { background: #e68900; }
+        button.info { background: #2196F3; }
+        button.info:hover { background: #0b7dda; }
+        button:disabled { background: #666; cursor: not-allowed; opacity: 0.6; }
+        .status-display { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 12px; }
+        .status-item { background: #444; padding: 8px; border-radius: 4px; }
+        .status-item label { color: #888; font-size: 10px; display: block; }
+        .status-item span { color: #4CAF50; font-weight: bold; font-size: 14px; }
+        .status-item.recording span { color: #f44336; }
+        .param-row { display: flex; gap: 5px; margin-bottom: 8px; align-items: center; }
+        .param-row label { flex: 0 0 100px; font-size: 11px; }
+        .param-row input { flex: 1; padding: 4px; background: #444; border: 1px solid #555; color: #fff; border-radius: 3px; font-size: 11px; }
+        .button-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+        .button-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
+        .angle-input { display: flex; gap: 10px; align-items: center; }
+        .angle-input input { width: 80px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="left-panel">
+            <div class="video-container">
+                <img id="video-feed" src="/video_feed" alt="Video Stream" draggable="false">
+                <canvas id="roi-canvas"></canvas>
+            </div>
+        </div>
+        
+        <div class="right-panel">
+            <div class="control-group">
+                <h3>连接设置</h3>
+                <div class="form-row">
+                    <label>IP 地址:</label>
+                    <input type="text" id="ip-input" value="192.168.144.25">
+                </div>
+                <div class="form-row">
+                    <label>控制端口:</label>
+                    <input type="number" id="port-input" value="37260">
+                </div>
+                <div class="form-row">
+                    <label>RTSP 端口:</label>
+                    <input type="number" id="rtsp-port-input" value="8554">
+                </div>
+                <div class="form-row">
+                    <label>RTSP 路径:</label>
+                    <select id="rtsp-path-input">
+                        <option value="main.264">main.264</option>
+                        <option value="live.264">live.264</option>
+                        <option value="video1">video1</option>
+                        <option value="stream.264">stream.264</option>
+                    </select>
+                </div>
+                <button onclick="connectCamera()">连接</button>
+                <button class="danger" onclick="disconnectCamera()">断开</button>
+            </div>
+            
+            <div class="control-group">
+                <h3>状态信息</h3>
+                <div class="status-display">
+                    <div class="status-item">
+                        <label>Yaw (°)</label>
+                        <span id="status-yaw">0.0</span>
+                    </div>
+                    <div class="status-item">
+                        <label>Pitch (°)</label>
+                        <span id="status-pitch">0.0</span>
+                    </div>
+                    <div class="status-item">
+                        <label>Zoom (x)</label>
+                        <span id="status-zoom">1.0</span>
+                    </div>
+                    <div class="status-item">
+                        <label>FPS</label>
+                        <span id="status-fps">0.0</span>
+                    </div>
+                    <div class="status-item">
+                        <label>模式</label>
+                        <span id="status-mode">-</span>
+                    </div>
+                    <div class="status-item">
+                        <label>安装方向</label>
+                        <span id="status-mount">-</span>
+                    </div>
+                    <div class="status-item">
+                        <label>跟踪状态</label>
+                        <span id="status-tracking">-</span>
+                    </div>
+                    <div class="status-item recording">
+                        <label>录像状态</label>
+                        <span id="status-recording">-</span>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="control-group">
+                <h3>角度控制</h3>
+                <div class="angle-input">
+                    <label>Yaw:</label>
+                    <input type="number" id="angle-yaw" value="0" step="1" min="-135" max="135">
+                    <label>Pitch:</label>
+                    <input type="number" id="angle-pitch" value="0" step="1" min="-90" max="25">
+                    <button onclick="setAngles()">设置</button>
+                </div>
+            </div>
+            
+            <div class="control-group">
+                <h3>媒体控制</h3>
+                <div class="button-grid-2">
+                    <button class="info" onclick="takeScreenshot()">📷 截图</button>
+                    <button id="btn-record" class="warning" onclick="toggleRecording()">🔴 开始录像</button>
+                </div>
+            </div>
+            
+            <div class="control-group">
+                <h3>云台控制</h3>
+                <div class="button-grid">
+                    <button onclick="setMode(0)">Lock</button>
+                    <button onclick="setMode(1)">Follow</button>
+                    <button onclick="setMode(2)">FPV</button>
+                    <button onclick="centerGimbal()">回中</button>
+                    <button class="danger" onclick="emergencyStop()">急停</button>
+                    <button id="btn-stop-tracking" class="warning" onclick="toggleTracking()">停止跟踪</button>
+                </div>
+            </div>
+            
+            <div class="control-group">
+                <h3>PID 参数调参</h3>
+                <div class="param-row">
+                    <label>K Yaw:</label>
+                    <input type="number" id="param-k-yaw" value="20.0" step="1.0" onchange="updateParam('K_PX_TO_DEG_YAW', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>K Pitch:</label>
+                    <input type="number" id="param-k-pitch" value="15.0" step="1.0" onchange="updateParam('K_PX_TO_DEG_PITCH', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>KP Yaw:</label>
+                    <input type="number" id="param-kp-yaw" value="1.2" step="0.1" onchange="updateParam('KP_YAW', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>KI Yaw:</label>
+                    <input type="number" id="param-ki-yaw" value="0.03" step="0.01" onchange="updateParam('KI_YAW', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>KD Yaw:</label>
+                    <input type="number" id="param-kd-yaw" value="0.15" step="0.05" onchange="updateParam('KD_YAW', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>KP Pitch:</label>
+                    <input type="number" id="param-kp-pitch" value="1.0" step="0.1" onchange="updateParam('KP_PITCH', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>KI Pitch:</label>
+                    <input type="number" id="param-ki-pitch" value="0.03" step="0.01" onchange="updateParam('KI_PITCH', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>KD Pitch:</label>
+                    <input type="number" id="param-kd-pitch" value="0.08" step="0.05" onchange="updateParam('KD_PITCH', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>Max Yaw:</label>
+                    <input type="number" id="param-max-yaw" value="60" step="5" onchange="updateParam('MAX_SPEED_YAW', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>Max Pitch:</label>
+                    <input type="number" id="param-max-pitch" value="40" step="5" onchange="updateParam('MAX_SPEED_PITCH', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>Deadzone Min:</label>
+                    <input type="number" id="param-dz-min" value="0.05" step="0.01" onchange="updateParam('DEADZONE_RATIO_MIN', this.value)">
+                </div>
+                <div class="param-row">
+                    <label>Deadzone Max:</label>
+                    <input type="number" id="param-dz-max" value="0.15" step="0.01" onchange="updateParam('DEADZONE_RATIO_MAX', this.value)">
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const socket = io();
+        let isDragging = false;
+        let startX, startY;
+        let dragStartTime;
+        let isRecording = false;
+        let isTracking = false;
+        const roiCanvas = document.getElementById('roi-canvas');
+        const roiCtx = roiCanvas.getContext('2d');
+        const videoFeed = document.getElementById('video-feed');
+        
+        // ★ 核心修复：使用后端下发的真实分辨率
+        let serverVideoWidth = 1920;
+        let serverVideoHeight = 1080;
+        
+        function resizeCanvas() {
+            const rect = roiCanvas.getBoundingClientRect();
+            roiCanvas.width = rect.width;
+            roiCanvas.height = rect.height;
+            console.log(`Canvas resized: ${roiCanvas.width}x${roiCanvas.height}`);
+        }
+        window.addEventListener('resize', resizeCanvas);
+        window.addEventListener('load', resizeCanvas);
+        setTimeout(resizeCanvas, 100);
+        setTimeout(resizeCanvas, 500);
+        resizeCanvas();
+        
+        function connectCamera() {
+            const ip = document.getElementById('ip-input').value;
+            const port = parseInt(document.getElementById('port-input').value);
+            const rtspPort = parseInt(document.getElementById('rtsp-port-input').value);
+            const rtspPath = document.getElementById('rtsp-path-input').value;
+            
+            fetch('/connect', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ip, port, rtsp_port: rtspPort, rtsp_path: rtspPath })
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success) {
+                    alert('连接成功！');
+                    videoFeed.src = '/video_feed?' + new Date().getTime();
+                    setTimeout(resizeCanvas, 500);
+                } else {
+                    alert('连接失败！');
+                }
+            });
+        }
+        
+        function disconnectCamera() {
+            fetch('/disconnect', { method: 'POST' })
+            .then(() => {
+                alert('已断开连接');
+                videoFeed.src = '';
+            });
+        }
+        
+        function takeScreenshot() {
+            fetch('/screenshot', { method: 'POST' })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success) {
+                    alert(`截图已保存: ${data.filename}`);
+                } else {
+                    alert('截图失败！');
+                }
+            });
+        }
+        
+        function toggleRecording() {
+            const btn = document.getElementById('btn-record');
+            
+            if (!isRecording) {
+                fetch('/recording/start', { method: 'POST' })
+                .then(response => response.json())
+                .then(data => {
+                    if (data.success) {
+                        isRecording = true;
+                        btn.textContent = '⏹️ 停止录像';
+                        btn.className = 'danger';
+                        alert('录像已开始');
+                    } else {
+                        alert('录像启动失败！');
+                    }
+                });
+            } else {
+                fetch('/recording/stop', { method: 'POST' })
+                .then(response => response.json())
+                .then(data => {
+                    if (data.success) {
+                        isRecording = false;
+                        btn.textContent = '🔴 开始录像';
+                        btn.className = 'warning';
+                        alert(`录像已保存: ${data.filename}`);
+                    }
+                });
+            }
+        }
+        
+        function setAngles() {
+            const yaw = parseFloat(document.getElementById('angle-yaw').value);
+            const pitch = parseFloat(document.getElementById('angle-pitch').value);
+            
+            fetch('/set_angles', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ yaw, pitch })
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success) {
+                    console.log(`角度设置成功: Yaw=${yaw}, Pitch=${pitch}`);
+                } else {
+                    alert('角度设置失败！');
+                }
+            });
+        }
+        
+        function setMode(mode) {
+            socket.emit('set_mode', { mode });
+        }
+        
+        function centerGimbal() {
+            socket.emit('center_gimbal');
+        }
+        
+        function emergencyStop() {
+            socket.emit('emergency_stop');
+        }
+        
+        function toggleTracking() {
+            if (isTracking) {
+                socket.emit('stop_tracking');
+            } else {
+                alert('请在视频画面上拖拽框选目标以开始跟踪');
+            }
+        }
+        
+        function updateParam(key, value) {
+            socket.emit('update_params', { [key]: parseFloat(value) });
+        }
+        
+        const activeKeys = new Set();
+        document.addEventListener('keydown', (e) => {
+            if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+            
+            const key = e.key.toLowerCase();
+            if (['w', 'a', 's', 'd'].includes(key)) {
+                e.preventDefault();
+                activeKeys.add(key);
+                socket.emit('manual_control', { active: true });
+                
+                let yaw = 0, pitch = 0;
+                if (activeKeys.has('w')) pitch = 30;
+                if (activeKeys.has('s')) pitch = -30;
+                if (activeKeys.has('a')) yaw = 30;
+                if (activeKeys.has('d')) yaw = -30;
+                
+                socket.emit('gimbal_speed', { yaw, pitch });
+            }
+            
+            if (key === '+' || key === '=') socket.emit('zoom', { direction: 1 });
+            if (key === '-' || key === '_') socket.emit('zoom', { direction: -1 });
+        });
+        
+        document.addEventListener('keyup', (e) => {
+            const key = e.key.toLowerCase();
+            if (['w', 'a', 's', 'd'].includes(key)) {
+                activeKeys.delete(key);
+                if (activeKeys.size === 0) {
+                    socket.emit('gimbal_speed', { yaw: 0, pitch: 0 });
+                    socket.emit('manual_control', { active: false });
+                }
+            }
+            if (key === '+' || key === '=' || key === '-' || key === '_') {
+                socket.emit('zoom', { direction: 0 });
+            }
+        });
+        
+        // ★ 核心修复：使用后端下发的真实分辨率计算坐标
+        function getVideoDimensions() {
+            const canvasRect = roiCanvas.getBoundingClientRect();
+            
+            const videoWidth = serverVideoWidth;
+            const videoHeight = serverVideoHeight;
+            
+            if (videoWidth === 0 || videoHeight === 0) return null;
+
+            const canvasAspect = canvasRect.width / canvasRect.height;
+            const videoAspect = videoWidth / videoHeight;
+            
+            let displayWidth, displayHeight, offsetX, offsetY;
+            
+            if (canvasAspect > videoAspect) {
+                displayHeight = canvasRect.height;
+                displayWidth = displayHeight * videoAspect;
+                offsetX = (canvasRect.width - displayWidth) / 2;
+                offsetY = 0;
+            } else {
+                displayWidth = canvasRect.width;
+                displayHeight = displayWidth / videoAspect;
+                offsetX = 0;
+                offsetY = (canvasRect.height - displayHeight) / 2;
+            }
+            
+            return {
+                displayWidth,
+                displayHeight,
+                offsetX,
+                offsetY,
+                videoWidth,
+                videoHeight,
+                canvasWidth: canvasRect.width,
+                canvasHeight: canvasRect.height
+            };
+        }
+        
+        roiCanvas.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            
+            isDragging = true;
+            dragStartTime = Date.now();
+            
+            const rect = roiCanvas.getBoundingClientRect();
+            startX = e.clientX - rect.left;
+            startY = e.clientY - rect.top;
+            
+            console.log(`Drag start: (${startX.toFixed(1)}, ${startY.toFixed(1)})`);
+        });
+        
+        document.addEventListener('mousemove', (e) => {
+            if (!isDragging) return;
+            e.preventDefault();
+            
+            const rect = roiCanvas.getBoundingClientRect();
+            const currentX = e.clientX - rect.left;
+            const currentY = e.clientY - rect.top;
+            
+            roiCtx.clearRect(0, 0, roiCanvas.width, roiCanvas.height);
+            roiCtx.strokeStyle = '#00ff00';
+            roiCtx.lineWidth = 2;
+            roiCtx.setLineDash([5, 5]);
+            
+            const width = currentX - startX;
+            const height = currentY - startY;
+            const left = width > 0 ? startX : currentX;
+            const top = height > 0 ? startY : currentY;
+            
+            roiCtx.strokeRect(left, top, Math.abs(width), Math.abs(height));
+            
+            roiCtx.fillStyle = '#00ff00';
+            roiCtx.font = '12px monospace';
+            roiCtx.fillText(`${Math.abs(width).toFixed(0)}×${Math.abs(height).toFixed(0)}`, left + 5, top - 5);
+        });
+        
+        document.addEventListener('mouseup', (e) => {
+            if (!isDragging) return;
+            e.preventDefault();
+            e.stopPropagation();
+            
+            isDragging = false;
+            
+            roiCtx.clearRect(0, 0, roiCanvas.width, roiCanvas.height);
+            
+            const rect = roiCanvas.getBoundingClientRect();
+            const endX = e.clientX - rect.left;
+            const endY = e.clientY - rect.top;
+            
+            const width = Math.abs(endX - startX);
+            const height = Math.abs(endY - startY);
+            const dragDuration = Date.now() - dragStartTime;
+            
+            console.log(`Drag end: (${endX.toFixed(1)}, ${endY.toFixed(1)}), size: ${width.toFixed(1)}x${height.toFixed(1)}, duration: ${dragDuration}ms`);
+            
+            if (width < 20 && height < 20 && dragDuration < 300) {
+                console.log('Detected as click');
+                handleVideoClick(startX, startY);
+            } else if (width >= 20 && height >= 20) {
+                console.log('Detected as ROI selection');
+                handleRoiSelection(startX, startY, endX, endY);
+            } else {
+                console.log('Selection too small, ignored');
+            }
+        });
+        
+        function handleVideoClick(clickX, clickY) {
+            const dims = getVideoDimensions();
+            if (!dims) {
+                console.error('Cannot get video dimensions');
+                return;
+            }
+            
+            if (clickX < dims.offsetX || clickX > dims.offsetX + dims.displayWidth ||
+                clickY < dims.offsetY || clickY > dims.offsetY + dims.displayHeight) {
+                console.log('Click outside video area');
+                return;
+            }
+            
+            const videoX = (clickX - dims.offsetX) / dims.displayWidth * dims.videoWidth;
+            const videoY = (clickY - dims.offsetY) / dims.displayHeight * dims.videoHeight;
+            
+            const centerX = dims.videoWidth / 2;
+            const centerY = dims.videoHeight / 2;
+            const nx = (videoX - centerX) / centerX;
+            const ny = (videoY - centerY) / centerY;
+            
+            const yaw = Math.round(nx * 30);
+            const pitch = Math.round(-ny * 30);
+            
+            console.log(`Click: video=(${videoX.toFixed(1)}, ${videoY.toFixed(1)}), speed=(${yaw}, ${pitch})`);
+            
+            socket.emit('manual_control', { active: true });
+            socket.emit('gimbal_speed', { yaw, pitch });
+            
+            setTimeout(() => {
+                socket.emit('gimbal_speed', { yaw: 0, pitch: 0 });
+                socket.emit('manual_control', { active: false });
+            }, 500);
+        }
+        
+        // ★ 核心修复：更精确的 ROI 坐标转换
+        function handleRoiSelection(x1, y1, x2, y2) {
+            const dims = getVideoDimensions();
+            if (!dims) {
+                console.error('Cannot get video dimensions');
+                return;
+            }
+            
+            const minX = Math.min(x1, x2);
+            const maxX = Math.max(x1, x2);
+            const minY = Math.min(y1, y2);
+            const maxY = Math.max(y1, y2);
+            
+            const relX1 = minX - dims.offsetX;
+            const relY1 = minY - dims.offsetY;
+            const relX2 = maxX - dims.offsetX;
+            const relY2 = maxY - dims.offsetY;
+            
+            const scaleX = dims.videoWidth / dims.displayWidth;
+            const scaleY = dims.videoHeight / dims.displayHeight;
+            
+            let videoX = Math.round(relX1 * scaleX);
+            let videoY = Math.round(relY1 * scaleY);
+            let videoW = Math.round((relX2 - relX1) * scaleX);
+            let videoH = Math.round((relY2 - relY1) * scaleY);
+            
+            console.log(`🎯 [Frontend] ROI -> Video Coords: x=${videoX}, y=${videoY}, w=${videoW}, h=${videoH}`);
+            
+            if (videoW < 20 || videoH < 20) {
+                console.warn('Selection too small');
+                return;
+            }
+            
+            socket.emit('init_tracker', { 
+                x: videoX, 
+                y: videoY, 
+                w: videoW, 
+                h: videoH 
+            });
+        }
+        
+        roiCanvas.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.deltaY < 0) {
+                socket.emit('zoom', { direction: 1 });
+                setTimeout(() => socket.emit('zoom', { direction: 0 }), 150);
+            } else {
+                socket.emit('zoom', { direction: -1 });
+                setTimeout(() => socket.emit('zoom', { direction: 0 }), 150);
+            }
+        });
+        
+        socket.on('status_update', (data) => {
+            document.getElementById('status-yaw').textContent = data.yaw || 0;
+            document.getElementById('status-pitch').textContent = data.pitch || 0;
+            document.getElementById('status-zoom').textContent = data.zoom || 1;
+            document.getElementById('status-fps').textContent = data.fps || 0;
+            
+            const modeNames = {0: 'Lock', 1: 'Follow', 2: 'FPV'};
+            document.getElementById('status-mode').textContent = modeNames[data.mode] || '-';
+            
+            const mountNames = {1: '正常', 2: '倒装'};
+            document.getElementById('status-mount').textContent = mountNames[data.mount_dir] || '-';
+            
+            document.getElementById('status-tracking').textContent = data.tracking ? '跟踪中' : '待机';
+            
+            if (data.recording) {
+                document.getElementById('status-recording').textContent = '录像中';
+                document.getElementById('status-recording').style.color = '#f44336';
+            } else {
+                document.getElementById('status-recording').textContent = '未录像';
+                document.getElementById('status-recording').style.color = '#4CAF50';
+            }
+            
+            // ★ 核心修复：接收后端下发的视频真实分辨率
+            if (data.video_width && data.video_height) {
+                serverVideoWidth = data.video_width;
+                serverVideoHeight = data.video_height;
+                console.log(`📺 Video resolution updated: ${serverVideoWidth}x${serverVideoHeight}`);
+            }
+            
+            isTracking = data.tracking;
+            const btnStopTracking = document.getElementById('btn-stop-tracking');
+            
+            if (isTracking) {
+                btnStopTracking.textContent = '停止跟踪';
+                btnStopTracking.className = 'danger';
+            } else {
+                btnStopTracking.textContent = '等待框选';
+                btnStopTracking.className = 'warning';
+            }
+        });
+        
+        socket.on('connect', () => {
+            socket.emit('get_params');
+        });
+        
+        socket.on('params_update', (params) => {
+            document.getElementById('param-k-yaw').value = params.K_PX_TO_DEG_YAW;
+            document.getElementById('param-k-pitch').value = params.K_PX_TO_DEG_PITCH;
+            document.getElementById('param-kp-yaw').value = params.KP_YAW;
+            document.getElementById('param-ki-yaw').value = params.KI_YAW;
+            document.getElementById('param-kd-yaw').value = params.KD_YAW;
+            document.getElementById('param-kp-pitch').value = params.KP_PITCH;
+            document.getElementById('param-ki-pitch').value = params.KI_PITCH;
+            document.getElementById('param-kd-pitch').value = params.KD_PITCH;
+            document.getElementById('param-max-yaw').value = params.MAX_SPEED_YAW;
+            document.getElementById('param-max-pitch').value = params.MAX_SPEED_PITCH;
+            document.getElementById('param-dz-min').value = params.DEADZONE_RATIO_MIN;
+            document.getElementById('param-dz-max').value = params.DEADZONE_RATIO_MAX;
+        });
+    </script>
+</body>
+</html>

@@ -137,9 +137,8 @@ def main():
         try:
             shutil.rmtree(dst_dir)
         except Exception as e:
-            print(f"Could not remove existing dist folder: {e}")
-            print("Make sure the running EXE is closed, then remove the folder manually.")
-            sys.exit(1)
+            print(f"⚠️ Could not remove existing dist folder: {e}")
+            print("⚠️ Will attempt to overwrite with PyInstaller (may fail if EXE is still running)...")
     pyinstaller_cmd = f'"{venv_pyinstaller}" --noconfirm --windowed --name "SIYI_Gimbal_Pro" --hidden-import=cv2 --hidden-import=numpy --hidden-import=PyQt5.QtCore --hidden-import=PyQt5.QtGui --hidden-import=PyQt5.QtWidgets siyi_gui_app.py'
     run_command(pyinstaller_cmd)
 
@@ -168,3 +167,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
